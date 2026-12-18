@@ -741,6 +741,9 @@ export default function App() {
           errorMessage={errorMessage}
           onChangeSongTitle={setSongTitle}
           onSelectLyricFile={handleSelectLyricFile}
+          onUpdateLyricRawText={(nextRawText) =>
+            setLyricFile((prev) => (prev ? { ...prev, rawText: nextRawText } : prev))
+          }
           onClearLyricFile={() => setLyricFile(null)}
           onSelectAudioFile={handleSelectAudioFile}
           onImportSuno={handleImportSuno}

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { X, RotateCcw, Minus, Plus } from 'lucide-react';
 import { formatTimecode } from '../audio/audioUtils';
 import { getVisibleLyricLineText } from '../core/lyrics';
@@ -9,6 +10,7 @@ interface TimingDrawerProps {
   lyricsSource?: LyricsSource;
   timingOffset: number;
   activeLineIndex: number | null;
+  translationToolbar?: ReactNode;
   onClose: () => void;
   onChangeOffset: (newOffset: number) => void;
   onNudgeLine: (lineIndex: number, deltaStart: number, deltaEnd: number) => void;
@@ -22,6 +24,7 @@ export function TimingDrawer({
   lyricsSource = 'user',
   timingOffset,
   activeLineIndex,
+  translationToolbar,
   onClose,
   onChangeOffset,
   onNudgeLine,
@@ -97,6 +100,10 @@ export function TimingDrawer({
           </button>
         </div>
       </div>
+
+      {translationToolbar && (
+        <div className="border-b border-white/10 py-3">{translationToolbar}</div>
+      )}
 
       <div className="mt-4 max-h-80 overflow-y-auto divide-y divide-white/5">
         {spokenLines.map((line) => {

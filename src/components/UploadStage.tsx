@@ -13,8 +13,15 @@ import {
 } from 'lucide-react';
 import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
 import { buildSampleProject } from '../audio/sampleSong';
+import {
+  applyTranslationsToRawLyrics,
+  buildBilingualTxtFileName,
+  formatBilingualTxtExport,
+} from '../core/bilingualTranslate';
 import { countDirectiveLines, countSpeakableUnits, parseLyrics } from '../core/lyrics';
+import { useLyricTranslation } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
+import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 
 interface UploadStageProps {
   songTitle: string;
@@ -33,6 +40,7 @@ interface UploadStageProps {
   errorMessage: string | null;
   onChangeSongTitle: (title: string) => void;
   onSelectLyricFile: (file: File) => void;
+  onUpdateLyricRawText: (rawText: string) => void;
   onClearLyricFile: () => void;
   onSelectAudioFile: (file: File) => void;
   onImportSuno: (url: string) => void;
@@ -53,6 +61,7 @@ export function UploadStage({
   errorMessage,
   onChangeSongTitle,
   onSelectLyricFile,
+  onUpdateLyricRawText,
   onClearLyricFile,
   onSelectAudioFile,
   onImportSuno,
@@ -70,6 +79,9 @@ export function UploadStage({
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [audioPreviewTime, setAudioPreviewTime] = useState(0);
 
+  const translationCtrl = useLyricTranslation<string>();
+  const lastInternalRawRef = useRef<string | null>(null);
+
   const sampleShowcase = useMemo(() => buildSampleProject(), []);
 
   const lyricStats = useMemo(() => {
@@ -83,6 +95,16 @@ export function UploadStage({
     const units = countSpeakableUnits(parsed);
     return { parsed, nonBlankLines, bilingualCount, directiveCount, units };
   }, [lyricFile]);
+
+  // Reset translation undo/error only when user uploads a new TXT or clears it
+  useEffect(() => {
+    const currentRaw = lyricFile?.rawText ?? null;
+    if (currentRaw === lastInternalRawRef.current) {
+      return;
+    }
+    lastInternalRawRef.current = null;
+    translationCtrl.resetHistory();
+  }, [lyricFile?.name, lyricFile?.rawText, translationCtrl.resetHistory]);
 
   // Reset audio preview state when audio file changes
   useEffect(() => {
@@ -166,8 +188,38 @@ export function UploadStage({
     setAudioPreviewTime(clamped);
   };
 
-  const canGenerate = Boolean(audioFile && !isGenerating && !isExportingMp3);
+  const canGenerate = Boolean(
+    audioFile && !isGenerating && !isExportingMp3 && !translationCtrl.isTranslating,
+  );
   const canExportMp3 = Boolean(audioFile && !isGenerating && !isExportingMp3);
+
+  const handleApplyRawTranslations = (
+    translations: Map<number, string>,
+    overwriteExisting: boolean,
+  ) => {
+    if (!lyricFile) return;
+    const nextRaw = applyTranslationsToRawLyrics(
+      lyricFile.rawText,
+      translations,
+      overwriteExisting,
+    );
+    lastInternalRawRef.current = nextRaw;
+    onUpdateLyricRawText(nextRaw);
+  };
+
+  const handleDownloadUploadBilingualTxt = () => {
+    if (!lyricFile || !lyricStats) return;
+    const content = formatBilingualTxtExport(lyricStats.parsed);
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildBilingualTxtFileName(songTitle.trim() || lyricFile.name);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
   const previewProgressRatio =
     audioFile && audioFile.duration > 0
       ? Math.min(1, audioPreviewTime / audioFile.duration)
@@ -303,8 +355,53 @@ export function UploadStage({
               </div>
 
               {lyricFile && lyricStats && (
-                <div className="mt-3 border-t border-white/10 pt-3">
-                  <div className="max-h-28 overflow-y-auto space-y-0.5 text-xs leading-relaxed">
+                <div className="mt-3 border-t border-white/10 pt-3 space-y-3">
+                  <LyricTranslationToolbar
+                    selectId="upload-translate-target-lang"
+                    targetLanguage={translationCtrl.targetLanguage}
+                    onChangeTargetLanguage={translationCtrl.setTargetLanguage}
+                    totalTranslatableCount={lyricStats.nonBlankLines}
+                    existingTranslationCount={lyricStats.bilingualCount}
+                    isTranslating={translationCtrl.isTranslating}
+                    progress={translationCtrl.progress}
+                    error={translationCtrl.error}
+                    canUndo={translationCtrl.canUndo}
+                    onTranslateMissing={() =>
+                      translationCtrl.startTranslation({
+                        lines: lyricStats.parsed,
+                        overwriteExisting: false,
+                        captureSnapshot: () => lyricFile.rawText,
+                        onApply: handleApplyRawTranslations,
+                      })
+                    }
+                    onTranslateOverwriteAll={() =>
+                      translationCtrl.startTranslation({
+                        lines: lyricStats.parsed,
+                        overwriteExisting: true,
+                        captureSnapshot: () => lyricFile.rawText,
+                        onApply: handleApplyRawTranslations,
+                      })
+                    }
+                    onCancel={translationCtrl.cancel}
+                    onRetry={() =>
+                      translationCtrl.retry({
+                        lines: lyricStats.parsed,
+                        captureSnapshot: () => lyricFile.rawText,
+                        onApply: handleApplyRawTranslations,
+                      })
+                    }
+                    onClearError={translationCtrl.clearError}
+                    onUndo={() => {
+                      const prevRaw = translationCtrl.undo();
+                      if (prevRaw !== null) {
+                        lastInternalRawRef.current = prevRaw;
+                        onUpdateLyricRawText(prevRaw);
+                      }
+                    }}
+                    onDownloadBilingualTxt={handleDownloadUploadBilingualTxt}
+                  />
+
+                  <div className="max-h-32 overflow-y-auto space-y-0.5 text-xs leading-relaxed">
                     {lyricStats.parsed.map((line) => {
                       if (line.isBlank) {
                         return <div key={line.lineIndex} className="h-2" />;

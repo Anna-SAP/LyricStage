@@ -17,6 +17,11 @@ import {
 import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
 import { getActiveLyricState } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import {
+  applyTranslationsToAlignedLines,
+  buildBilingualTxtFileName,
+  formatBilingualTxtExport,
+} from '../core/bilingualTranslate';
 import { getLyricPositionLabel, normalizeLyricPosition } from '../core/lyricPosition';
 import {
   getVisibleLyricLineText,
@@ -24,8 +29,10 @@ import {
   resolveBilingualDisplayMode,
 } from '../core/lyrics';
 import { getVisualTheme } from '../core/themes';
+import { useLyricTranslation } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type {
+  AlignedLine,
   BilingualDisplayMode,
   CustomBackground,
   LyricPosition,
@@ -33,6 +40,7 @@ import type {
 } from '../types/lyricVideo';
 import { BackgroundDrawer } from './BackgroundDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
+import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 import { TimingDrawer } from './TimingDrawer';
 
 const BILINGUAL_MODE_OPTIONS: ReadonlyArray<{ id: BilingualDisplayMode; label: string }> = [
@@ -85,6 +93,18 @@ export function VideoPlayerStage({
 
   const currentTimeRef = useRef(0);
   const lastUiSyncRef = useRef(0);
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
+  const translationCtrl = useLyricTranslation<{
+    lines: AlignedLine[];
+    rawLyrics: string;
+    bilingualDisplayMode?: BilingualDisplayMode;
+  }>();
+
+  useEffect(() => {
+    translationCtrl.resetHistory();
+  }, [project.id, project.createdAt, translationCtrl.resetHistory]);
 
   const theme = getVisualTheme(project.analysis?.directionId);
   const duration = Math.max(1, project.duration);
@@ -340,6 +360,48 @@ export function VideoPlayerStage({
       bilingualDisplayMode: nextMode,
     });
   };
+
+  const handleApplyProjectTranslations = (
+    translations: Map<number, string>,
+    overwriteExisting: boolean,
+  ) => {
+    const latest = projectRef.current;
+    const updatedLines = applyTranslationsToAlignedLines(
+      latest.lines,
+      translations,
+      overwriteExisting,
+    );
+    onUpdateProject({
+      ...latest,
+      lines: updatedLines,
+      rawLyrics: formatBilingualTxtExport(updatedLines),
+      bilingualDisplayMode: resolveBilingualDisplayMode('bilingual', updatedLines),
+    });
+  };
+
+  const handleDownloadPlayerBilingualTxt = () => {
+    const content = formatBilingualTxtExport(project.lines);
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildBilingualTxtFileName(project.title);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const translatableCount = project.lines.filter(
+    (l) => !l.isBlank && !l.isDirective && l.tokens.some((t) => t.isSpeakable),
+  ).length;
+  const existingTransCount = project.lines.filter(
+    (l) =>
+      !l.isBlank &&
+      !l.isDirective &&
+      l.tokens.some((t) => t.isSpeakable) &&
+      Boolean(l.translation?.trim()),
+  ).length;
 
   const hasBilingual = hasBilingualTranslations(project.lines);
   const effectiveDisplayMode = resolveBilingualDisplayMode(
@@ -667,6 +729,68 @@ export function VideoPlayerStage({
           lyricsSource={project.lyricsSource}
           timingOffset={project.timingOffset}
           activeLineIndex={activeState.activeLineIndex}
+          translationToolbar={
+            <LyricTranslationToolbar
+              selectId="player-translate-target-lang"
+              targetLanguage={translationCtrl.targetLanguage}
+              onChangeTargetLanguage={translationCtrl.setTargetLanguage}
+              totalTranslatableCount={translatableCount}
+              existingTranslationCount={existingTransCount}
+              isTranslating={translationCtrl.isTranslating}
+              progress={translationCtrl.progress}
+              error={translationCtrl.error}
+              canUndo={translationCtrl.canUndo}
+              onTranslateMissing={() =>
+                translationCtrl.startTranslation({
+                  lines: project.lines,
+                  overwriteExisting: false,
+                  captureSnapshot: () => ({
+                    lines: project.lines,
+                    rawLyrics: project.rawLyrics,
+                    bilingualDisplayMode: project.bilingualDisplayMode,
+                  }),
+                  onApply: handleApplyProjectTranslations,
+                })
+              }
+              onTranslateOverwriteAll={() =>
+                translationCtrl.startTranslation({
+                  lines: project.lines,
+                  overwriteExisting: true,
+                  captureSnapshot: () => ({
+                    lines: project.lines,
+                    rawLyrics: project.rawLyrics,
+                    bilingualDisplayMode: project.bilingualDisplayMode,
+                  }),
+                  onApply: handleApplyProjectTranslations,
+                })
+              }
+              onCancel={translationCtrl.cancel}
+              onRetry={() =>
+                translationCtrl.retry({
+                  lines: project.lines,
+                  captureSnapshot: () => ({
+                    lines: project.lines,
+                    rawLyrics: project.rawLyrics,
+                    bilingualDisplayMode: project.bilingualDisplayMode,
+                  }),
+                  onApply: handleApplyProjectTranslations,
+                })
+              }
+              onClearError={translationCtrl.clearError}
+              onUndo={() => {
+                const snap = translationCtrl.undo();
+                if (snap) {
+                  onUpdateProject({
+                    ...projectRef.current,
+                    lines: snap.lines,
+                    rawLyrics: snap.rawLyrics,
+                    bilingualDisplayMode: snap.bilingualDisplayMode,
+                  });
+                }
+              }}
+              onDownloadBilingualTxt={handleDownloadPlayerBilingualTxt}
+            />
+          }
           onClose={() => setTimingOpen(false)}
           onChangeOffset={(nextOffset) =>
             onUpdateProject({ ...project, timingOffset: nextOffset })

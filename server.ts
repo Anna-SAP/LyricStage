@@ -13,6 +13,13 @@ import {
   parseLyrics,
 } from './src/core/lyrics.ts';
 import {
+  TRANSLATION_LANGUAGES,
+  sanitizeTranslatedLine,
+  type KnownTranslationPair,
+  type TranslatableLineTarget,
+  type TranslationTargetLanguage,
+} from './src/core/bilingualTranslate.ts';
+import {
   extractSunoTrackFromHtml,
   isAllowedSunoMediaUrl,
   validateSunoShareUrl,
@@ -1101,6 +1108,230 @@ async function startServer() {
     } catch (err: unknown) {
       const friendly = formatFriendlyGeminiError(err);
       console.error('[/api/align] error:', (err as Error)?.message || err);
+      return res.status(friendly.status).json({ error: friendly.message });
+    }
+  });
+
+  app.post('/api/translate-lyrics', async (req, res) => {
+    try {
+      const currentKey = process.env.GEMINI_API_KEY || '';
+      if (!currentKey) {
+        return res.status(503).json({
+          error: '未检测到 GEMINI_API_KEY，请在 Settings > Secrets 面板配置后再使用 AI 翻译。',
+        });
+      }
+      if (currentKey !== lastSeenGeminiKey) {
+        lastSeenGeminiKey = currentKey;
+        hydrogenDailyCooldownUntil = 0;
+      }
+
+      const { targetLanguage, fullLyricsContext, lines, knownTranslations } = req.body ?? {};
+      const langSpec =
+        TRANSLATION_LANGUAGES.find((l) => l.id === targetLanguage) ?? TRANSLATION_LANGUAGES[0];
+      const safeTargetLang: TranslationTargetLanguage = langSpec.id;
+
+      if (!Array.isArray(lines) || lines.length === 0) {
+        return res.status(400).json({ error: '缺少待翻译的歌词行。' });
+      }
+      if (lines.length > 60) {
+        return res.status(400).json({ error: '单批翻译行数过多，请分批提交。' });
+      }
+
+      const safeTargets: TranslatableLineTarget[] = lines
+        .filter(
+          (l: unknown): l is TranslatableLineTarget =>
+            Boolean(l) &&
+            typeof (l as TranslatableLineTarget).lineIndex === 'number' &&
+            typeof (l as TranslatableLineTarget).originalText === 'string' &&
+            (l as TranslatableLineTarget).originalText.trim().length > 0,
+        )
+        .map((l) => ({
+          lineIndex: l.lineIndex,
+          originalText: l.originalText.trim(),
+          sectionHint: typeof l.sectionHint === 'string' ? l.sectionHint : undefined,
+        }));
+
+      if (safeTargets.length === 0) {
+        return res.status(400).json({ error: '没有可翻译的有效歌词行。' });
+      }
+
+      const safeKnown: KnownTranslationPair[] = Array.isArray(knownTranslations)
+        ? knownTranslations
+            .filter(
+              (k: unknown): k is KnownTranslationPair =>
+                Boolean(k) &&
+                typeof (k as KnownTranslationPair).originalText === 'string' &&
+                typeof (k as KnownTranslationPair).translation === 'string' &&
+                (k as KnownTranslationPair).translation.trim().length > 0,
+            )
+            .slice(0, 120)
+        : [];
+
+      const safeContext =
+        typeof fullLyricsContext === 'string' && fullLyricsContext.trim()
+          ? fullLyricsContext.trim().slice(0, 16_000)
+          : safeTargets.map((t) => t.originalText).join('\n');
+
+      const systemInstruction = [
+        'You are a literary song-lyric translator adhering strictly to 信、达、雅 (faithfulness, expressiveness, elegance).',
+        `Your task is to detect the original language automatically and translate ONLY the requested batch lines into ${langSpec.promptName}.`,
+        'Rules you MUST follow:',
+        '1. Read the entire song context first to understand the narrative arc, speaker perspective, emotional restraint, tense, imagery, and proper nouns before translating any line.',
+        '2. Keep exact 1-to-1 line correspondence: return exactly one translation string for every requested `lineIndex`, preserving order and count.',
+        '3. Preserve concrete imagery and details (e.g., porch light -> 门廊的灯, chipped coffee cup -> 磕缺的咖啡杯); never omit visual details or invent ideas absent from the original.',
+        '4. Natural, restrained, poetic phrasing suitable as a clean lyric-video subtitle sub-line — concise, no wordy padding, no footnotes, no parentheses explanations, no wrapping quotes, and never repeat the original text or " / ".',
+        '5. Keep proper nouns unified across the whole song using conventional translations (e.g., Miller -> 米勒), keep pronouns and tense consistent throughout, and keep repeated chorus/refrain lines strictly identical to the reference translations provided.',
+      ].join('\n');
+
+      const promptParts = [
+        `Target language: ${langSpec.promptName} (${safeTargetLang})`,
+        '',
+        '=== FULL SONG LYRICS CONTEXT (read completely first for tone, imagery, pronouns, and proper nouns) ===',
+        safeContext,
+      ];
+
+      if (safeKnown.length > 0) {
+        promptParts.push(
+          '',
+          '=== ALREADY TRANSLATED / CONSISTENCY GLOSSARY (reuse exact wording for repeated lines & keep proper nouns/style unified) ===',
+          JSON.stringify(safeKnown),
+        );
+      }
+
+      promptParts.push(
+        '',
+        `=== BATCH LINES TO TRANSLATE (${safeTargets.length} lines — output strictly matching lineIndex) ===`,
+        JSON.stringify(safeTargets),
+      );
+
+      const promptInput = promptParts.join('\n');
+      const responseSchema = {
+        type: 'object',
+        properties: {
+          detectedSourceLanguage: {
+            type: 'string',
+            description: 'Detected source language of the lyrics, e.g. English, Japanese, Chinese.',
+          },
+          translations: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                lineIndex: { type: 'integer' },
+                translation: { type: 'string' },
+              },
+              required: ['lineIndex', 'translation'],
+            },
+          },
+        },
+        required: ['detectedSourceLanguage', 'translations'],
+      };
+
+      const hydrogenOnCooldown = Date.now() < hydrogenDailyCooldownUntil;
+      const attempts: Array<{
+        model: string;
+        thinkingLevel: 'low' | 'minimal';
+        delayMs: number;
+      }> = hydrogenOnCooldown
+        ? [
+            { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', delayMs: 0 },
+            { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', delayMs: 1500 },
+          ]
+        : [
+            { model: 'gemini-4-hydrogen', thinkingLevel: 'low', delayMs: 0 },
+            { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', delayMs: 900 },
+            { model: 'gemini-4-hydrogen', thinkingLevel: 'low', delayMs: 2500 },
+          ];
+
+      let lastErr: unknown = null;
+      for (const attempt of attempts) {
+        if (attempt.model === 'gemini-4-hydrogen' && Date.now() < hydrogenDailyCooldownUntil) {
+          continue;
+        }
+        if (attempt.delayMs > 0) {
+          await new Promise((r) => setTimeout(r, attempt.delayMs));
+        }
+
+        try {
+          const interaction = await ai.interactions.create({
+            model: attempt.model,
+            input: promptInput,
+            system_instruction: systemInstruction,
+            generation_config: {
+              thinking_level: attempt.thinkingLevel,
+            },
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: responseSchema,
+            },
+          });
+
+          const jsonText = interaction.output_text?.trim() || '{}';
+          const parsed = JSON.parse(jsonText) as {
+            detectedSourceLanguage?: string;
+            translations?: Array<{ lineIndex: number; translation: string }>;
+          };
+
+          const rawMap = new Map<number, string>();
+          for (const item of Array.isArray(parsed?.translations) ? parsed.translations : []) {
+            if (typeof item?.lineIndex === 'number' && typeof item?.translation === 'string') {
+              const cleaned = sanitizeTranslatedLine(
+                item.translation,
+                safeTargets.find((t) => t.lineIndex === item.lineIndex)?.originalText,
+              );
+              if (cleaned) {
+                rawMap.set(item.lineIndex, cleaned);
+              }
+            }
+          }
+
+          const orderedTranslations = safeTargets.map((t) => ({
+            lineIndex: t.lineIndex,
+            translation: rawMap.get(t.lineIndex) || '',
+          }));
+
+          const missing = orderedTranslations.filter((x) => !x.translation);
+          if (missing.length > 0) {
+            throw new Error(`翻译返回缺少 ${missing.length} 行译文，请重试。`);
+          }
+
+          return res.json({
+            detectedSourceLanguage:
+              typeof parsed?.detectedSourceLanguage === 'string'
+                ? parsed.detectedSourceLanguage
+                : '',
+            translations: orderedTranslations,
+          });
+        } catch (err: unknown) {
+          lastErr = err;
+          const status = (err as { status?: number })?.status;
+          const msg = String((err as Error)?.message || '');
+          if (
+            attempt.model === 'gemini-4-hydrogen' &&
+            (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) &&
+            (msg.includes('PerDay') || msg.includes('per day'))
+          ) {
+            hydrogenDailyCooldownUntil = Date.now() + 10 * 60 * 1000;
+          }
+          const isTransient =
+            status === 503 ||
+            status === 429 ||
+            status === 500 ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('"code":503') ||
+            msg.includes('RESOURCE_EXHAUSTED');
+          if (!isTransient) {
+            throw err;
+          }
+        }
+      }
+
+      throw lastErr || new Error('AI 翻译服务暂时不可用，请重试。');
+    } catch (err: unknown) {
+      const friendly = formatFriendlyGeminiError(err);
+      console.error('[/api/translate-lyrics] error:', (err as Error)?.message || err);
       return res.status(friendly.status).json({ error: friendly.message });
     }
   });
