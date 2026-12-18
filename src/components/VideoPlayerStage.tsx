@@ -1,0 +1,557 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Play,
+  Pause,
+  Volume2,
+  VolumeX,
+  Maximize2,
+  Download,
+  Share2,
+  SlidersHorizontal,
+  Copy,
+  Check,
+  Loader2,
+  Palette,
+} from 'lucide-react';
+import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
+import { getActiveLyricState } from '../core/alignment';
+import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import { getVisibleLyricLineText } from '../core/lyrics';
+import { getVisualTheme } from '../core/themes';
+import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
+import type { CustomBackground, LyricVideoProject } from '../types/lyricVideo';
+import { BackgroundDrawer } from './BackgroundDrawer';
+import { TimingDrawer } from './TimingDrawer';
+
+interface VideoPlayerStageProps {
+  project: LyricVideoProject;
+  audioUrl: string;
+  peaks: number[];
+  sunoCoverDataUrl?: string | null;
+  isShareView: boolean;
+  isSharing: boolean;
+  shareUrl: string | null;
+  shareError: string | null;
+  onUpdateProject: (updated: LyricVideoProject) => void;
+  onOpenExport: () => void;
+  onCreateShareLink: () => void;
+}
+
+export function VideoPlayerStage({
+  project,
+  audioUrl,
+  peaks,
+  sunoCoverDataUrl,
+  isShareView,
+  isSharing,
+  shareUrl,
+  shareError,
+  onUpdateProject,
+  onOpenExport,
+  onCreateShareLink,
+}: VideoPlayerStageProps) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const bgImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const bgImagesRef = useRef<Array<HTMLImageElement | null>>([]);
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isMuted, setIsMuted] = useState(false);
+  const [timingOpen, setTimingOpen] = useState(false);
+  const [bgDrawerOpen, setBgDrawerOpen] = useState(false);
+  const [bgImageVersion, setBgImageVersion] = useState(0);
+  const [copied, setCopied] = useState(false);
+
+  const currentTimeRef = useRef(0);
+  const lastUiSyncRef = useRef(0);
+
+  const theme = getVisualTheme(project.analysis?.directionId);
+  const duration = Math.max(1, project.duration);
+
+  const activeState = getActiveLyricState(project.lines, currentTime, project.timingOffset);
+
+  const bgImageItems = normalizeBackgroundImages(project.customBackground);
+  const bgImageKey = bgImageItems.map((item) => item.dataUrl).join('||');
+
+  useEffect(() => {
+    const urls = bgImageKey ? bgImageKey.split('||') : [];
+    if (urls.length === 0) {
+      bgImagesRef.current = [];
+      setBgImageVersion((v) => v + 1);
+      return;
+    }
+
+    let cancelled = false;
+    const syncList = () => {
+      if (cancelled) return;
+      bgImagesRef.current = urls.map((url) => bgImageCacheRef.current.get(url) ?? null);
+      setBgImageVersion((v) => v + 1);
+    };
+
+    syncList();
+
+    urls.forEach((url) => {
+      if (bgImageCacheRef.current.has(url)) return;
+      const img = new Image();
+      img.onload = () => {
+        bgImageCacheRef.current.set(url, img);
+        syncList();
+      };
+      img.onerror = () => {
+        syncList();
+      };
+      img.src = url;
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [bgImageKey]);
+
+  // Sync audio playback events
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const onPlay = () => setIsPlaying(true);
+    const onPause = () => {
+      setIsPlaying(false);
+      currentTimeRef.current = audio.currentTime;
+      setCurrentTime(audio.currentTime);
+    };
+    const onEnded = () => {
+      setIsPlaying(false);
+      currentTimeRef.current = duration;
+      setCurrentTime(duration);
+    };
+    const onSeeked = () => {
+      currentTimeRef.current = audio.currentTime;
+      setCurrentTime(audio.currentTime);
+    };
+
+    audio.addEventListener('play', onPlay);
+    audio.addEventListener('pause', onPause);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('seeked', onSeeked);
+
+    return () => {
+      audio.removeEventListener('play', onPlay);
+      audio.removeEventListener('pause', onPause);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('seeked', onSeeked);
+    };
+  }, [duration]);
+
+  // 60fps Canvas render loop decoupled from React state re-renders
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let rafId = 0;
+
+    const drawFrame = () => {
+      const audio = audioRef.current;
+      const t = audio && !audio.paused ? audio.currentTime : currentTimeRef.current;
+      currentTimeRef.current = t;
+
+      // Throttle React UI timecode/slider updates to ~10Hz so DOM stays stable for clicks
+      const now = performance.now();
+      if (isPlaying && now - lastUiSyncRef.current >= 90) {
+        lastUiSyncRef.current = now;
+        setCurrentTime(t);
+      }
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cssW = canvas.clientWidth || 1024;
+      const cssH = canvas.clientHeight || 576;
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(cssH * dpr);
+
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      renderLyricVideoFrame({
+        ctx,
+        width: cssW,
+        height: cssH,
+        project,
+        currentTime: t,
+        audioEnergy: getAudioEnergyAtTime(peaks, duration, t),
+        peaks,
+        backgroundImages: bgImagesRef.current,
+      });
+      ctx.restore();
+
+      if (isPlaying) {
+        rafId = requestAnimationFrame(drawFrame);
+      }
+    };
+
+    drawFrame();
+    if (isPlaying) {
+      rafId = requestAnimationFrame(drawFrame);
+    }
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [project, peaks, duration, isPlaying, bgImageVersion]);
+
+  const togglePlay = async () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      try {
+        await audio.play();
+      } catch {
+        // Ignore browser autoplay restrictions if triggered programmatically
+      }
+    } else {
+      audio.pause();
+    }
+  };
+
+  const handleSeek = (nextTime: number) => {
+    const clamped = Math.max(0, Math.min(duration, nextTime));
+    currentTimeRef.current = clamped;
+    if (audioRef.current) {
+      audioRef.current.currentTime = clamped;
+    }
+    setCurrentTime(clamped);
+
+    // Immediately repaint canvas at seeked timestamp when paused
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (canvas && ctx) {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cssW = canvas.clientWidth || 1024;
+      const cssH = canvas.clientHeight || 576;
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      renderLyricVideoFrame({
+        ctx,
+        width: cssW,
+        height: cssH,
+        project,
+        currentTime: clamped,
+        audioEnergy: getAudioEnergyAtTime(peaks, duration, clamped),
+        peaks,
+        backgroundImages: bgImagesRef.current,
+      });
+      ctx.restore();
+    }
+  };
+
+  const toggleMute = () => {
+    if (audioRef.current) {
+      audioRef.current.muted = !isMuted;
+    }
+    setIsMuted(!isMuted);
+  };
+
+  const handleFullscreen = () => {
+    const el = stageBoxRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      el.requestFullscreen?.().catch(() => {});
+    }
+  };
+
+  const handleCopyShareUrl = async () => {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Fallback ignored
+    }
+  };
+
+  const handleNudgeLine = (lineIndex: number, deltaStart: number, deltaEnd: number) => {
+    const updatedLines = project.lines.map((line) => {
+      if (line.lineIndex !== lineIndex) return line;
+      const newStart = Math.max(0, Math.min(duration - 0.2, line.start + deltaStart));
+      const newEnd = Math.max(newStart + 0.2, Math.min(duration, line.end + deltaEnd));
+      const oldSpan = Math.max(0.05, line.end - line.start);
+      const newSpan = newEnd - newStart;
+      return {
+        ...line,
+        start: Number(newStart.toFixed(3)),
+        end: Number(newEnd.toFixed(3)),
+        tokens: line.tokens.map((tok) => {
+          const r0 = (tok.start - line.start) / oldSpan;
+          const r1 = (tok.end - line.start) / oldSpan;
+          return {
+            ...tok,
+            start: Number((newStart + r0 * newSpan).toFixed(3)),
+            end: Number((newStart + r1 * newSpan).toFixed(3)),
+          };
+        }),
+      };
+    });
+    onUpdateProject({ ...project, lines: updatedLines });
+  };
+
+  const activeLineObj = project.lines.find((l) => l.lineIndex === activeState.activeLineIndex);
+
+  return (
+    <main
+      data-stage={isShareView ? 'share' : 'player'}
+      data-playing={isPlaying ? 'true' : 'false'}
+      data-lyrics-source={project.lyricsSource || 'user'}
+      className="mx-auto w-full max-w-5xl px-6 py-6"
+    >
+      <audio ref={audioRef} src={audioUrl} preload="auto" />
+
+      {/* Title & Unboxed Aesthetic Metadata */}
+      <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[#F4F2ED] sm:text-3xl">
+            {project.title}
+          </h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
+            <span>视觉风格：{theme.nameZh}</span>
+            {project.customBackground?.type === 'solid' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>纯色背景</span>
+              </>
+            )}
+            {project.customBackground?.type === 'image' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {bgImageItems.length > 1
+                    ? `多图轮播背景 (${bgImageItems.length}张)`
+                    : '图片背景'}
+                </span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span>{project.analysis?.moodLabelZh || '情绪适配'}</span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">{Math.round(project.analysis?.bpmEstimate || 88)} BPM</span>
+            <span aria-hidden="true">·</span>
+            {project.lyricsSource === 'auto' ? (
+              <>
+                <span>音频自动识别</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#F4F2ED]/85">歌词仅供参考</span>
+              </>
+            ) : (
+              <span>逐字原文锁定</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {!isShareView && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setBgDrawerOpen((v) => !v);
+                  setTimingOpen(false);
+                }}
+                className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  bgDrawerOpen
+                    ? 'border-[#E04F33] bg-[#E04F33]/15 text-[#F4F2ED]'
+                    : 'border-white/15 text-[#D4D4D8] hover:bg-white/5'
+                }`}
+              >
+                <Palette className="h-3.5 w-3.5" />
+                <span>更换背景</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTimingOpen((v) => !v);
+                  setBgDrawerOpen(false);
+                }}
+                className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  timingOpen
+                    ? 'border-[#E04F33] bg-[#E04F33]/15 text-[#F4F2ED]'
+                    : 'border-white/15 text-[#D4D4D8] hover:bg-white/5'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>微调时间轴</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSharing}
+                onClick={onCreateShareLink}
+                className="inline-flex items-center gap-2 rounded-lg border border-white/15 px-4 py-2 text-xs font-medium text-[#F4F2ED] transition-colors hover:bg-white/5 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isSharing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Share2 className="h-3.5 w-3.5" />
+                )}
+                <span>生成分享链接</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenExport}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#E04F33] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#C94329] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>导出视频文件</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Cinema Canvas Viewport */}
+      <div
+        ref={stageBoxRef}
+        className="overflow-hidden rounded-xl border border-white/10 bg-[#070709]"
+      >
+        <div className="relative aspect-video w-full bg-[#070709]">
+          <canvas
+            ref={canvasRef}
+            data-testid="lyric-video-canvas"
+            onClick={togglePlay}
+            className="block h-full w-full cursor-pointer"
+          />
+          {/* Accessible live lyric readout for screen readers & DOM verification */}
+          <div className="sr-only" aria-live="polite" data-testid="active-lyric-text">
+            {activeLineObj ? getVisibleLyricLineText(activeLineObj.tokens) : ''}
+          </div>
+        </div>
+
+        {/* Transport Control Bar */}
+        <div className="flex flex-wrap items-center gap-4 border-t border-white/10 bg-[#111114] px-5 py-3.5">
+          <button
+            type="button"
+            aria-label={isPlaying ? '暂停播放' : '开始播放'}
+            onClick={togglePlay}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F4F2ED] text-[#0A0A0C] transition-colors hover:bg-white cursor-pointer"
+          >
+            {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+          </button>
+
+          <div className="font-mono text-xs text-[#D4D4D8] tabular-nums shrink-0">
+            {formatTimecode(currentTime, true)} / {formatTimecode(duration, true)}
+          </div>
+
+          <div className="flex-1 min-w-[180px]">
+            <label htmlFor="video-scrubber" className="sr-only">
+              播放进度条
+            </label>
+            <input
+              id="video-scrubber"
+              type="range"
+              min={0}
+              max={duration}
+              step={0.02}
+              value={Math.min(duration, currentTime)}
+              onChange={(e) => handleSeek(Number(e.target.value))}
+              className="w-full accent-[#E04F33] cursor-pointer"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              aria-label={isMuted ? '取消静音' : '静音'}
+              onClick={toggleMute}
+              className="rounded-lg p-2 text-[#A1A1AA] hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              aria-label="全屏播放"
+              onClick={handleFullscreen}
+              className="rounded-lg p-2 text-[#A1A1AA] hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              <Maximize2 className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Share Link Feedback Banner */}
+      {shareUrl && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/15 bg-[#121216] px-5 py-3.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-medium text-[#A1A1AA]">分享链接已生成，好友打开即可播放</div>
+            <a
+              href={shareUrl}
+              className="mt-0.5 block truncate font-mono text-sm text-[#F4F2ED] underline decoration-white/25 hover:decoration-[#E04F33]"
+            >
+              {shareUrl}
+            </a>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyShareUrl}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#F4F2ED] px-3.5 py-2 text-xs font-semibold text-[#0A0A0C] hover:bg-white whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copied ? '已复制链接' : '复制链接'}</span>
+          </button>
+        </div>
+      )}
+
+      {shareError && (
+        <div className="mt-4 rounded-xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-xs text-red-200">
+          {shareError}
+        </div>
+      )}
+
+      {/* Design Rationale Note */}
+      {project.analysis?.visualRationaleZh && (
+        <p className="mt-4 text-xs leading-relaxed text-[#71717A]">
+          视觉编排说明：{project.analysis.visualRationaleZh}
+        </p>
+      )}
+
+      {/* Optional Background Customization Drawer */}
+      {!isShareView && (
+        <BackgroundDrawer
+          open={bgDrawerOpen}
+          customBackground={project.customBackground || { type: 'theme' }}
+          sunoCoverDataUrl={sunoCoverDataUrl}
+          onChange={(nextBg: CustomBackground) =>
+            onUpdateProject({ ...project, customBackground: nextBg })
+          }
+          onClose={() => setBgDrawerOpen(false)}
+        />
+      )}
+
+      {/* Optional Timing Fine-Tune Drawer */}
+      {!isShareView && (
+        <TimingDrawer
+          open={timingOpen}
+          lines={project.lines}
+          lyricsSource={project.lyricsSource}
+          timingOffset={project.timingOffset}
+          activeLineIndex={activeState.activeLineIndex}
+          onClose={() => setTimingOpen(false)}
+          onChangeOffset={(nextOffset) =>
+            onUpdateProject({ ...project, timingOffset: nextOffset })
+          }
+          onNudgeLine={handleNudgeLine}
+          onSeekTo={handleSeek}
+        />
+      )}
+    </main>
+  );
+}

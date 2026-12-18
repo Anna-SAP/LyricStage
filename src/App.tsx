@@ -1,0 +1,794 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Loader2, AlertCircle } from 'lucide-react';
+import { blobToBase64, decodeAudioSummary } from './audio/audioUtils';
+import { buildSampleProject } from './audio/sampleSong';
+import { ExportModal } from './components/ExportModal';
+import { TopBar } from './components/TopBar';
+import { UploadStage } from './components/UploadStage';
+import { VideoPlayerStage } from './components/VideoPlayerStage';
+import { applyAlignmentResponse } from './core/alignment';
+import { buildIndexedLyricsPromptPayload, parseLyrics } from './core/lyrics';
+import {
+  exportAudioAsMp3,
+  resolveStandaloneAudioTitle,
+  type AudioExportResult,
+} from './export/audioMp3Exporter';
+import { exportLyricVideo, type VideoExportResult } from './export/videoExporter';
+import type { AlignmentApiResponse, LyricVideoProject } from './types/lyricVideo';
+
+async function safeParseApiJson<T>(res: Response, fallbackMsg: string): Promise<T> {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(`${fallbackMsg}（HTTP ${res.status}，服务返回了非 JSON 响应，请稍后重试）`);
+  }
+}
+
+export default function App() {
+  const [mode, setMode] = useState<'create' | 'player' | 'share'>('create');
+
+  // Upload stage inputs
+  const [songTitle, setSongTitle] = useState('');
+  const [lyricFile, setLyricFile] = useState<{ name: string; rawText: string } | null>(null);
+  const [audioFileState, setAudioFileState] = useState<{
+    name: string;
+    blob: Blob;
+    previewUrl: string;
+    mimeType: string;
+    duration: number;
+    peaks: number[];
+    audioBuffer: AudioBuffer;
+    serverAudioId?: string;
+  } | null>(null);
+
+  const [isImportingSuno, setIsImportingSuno] = useState(false);
+  const [sunoCoverDataUrl, setSunoCoverDataUrl] = useState<string | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isExportingMp3, setIsExportingMp3] = useState(false);
+  const [generationStage, setGenerationStage] = useState('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Active loaded project
+  const [project, setProject] = useState<LyricVideoProject | null>(null);
+  const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null);
+  const [activeAudioBlob, setActiveAudioBlob] = useState<Blob | null>(null);
+  const [activeAudioBuffer, setActiveAudioBuffer] = useState<AudioBuffer | null>(null);
+  const [activePeaks, setActivePeaks] = useState<number[]>([]);
+
+  // Share state
+  const [isSharing, setIsSharing] = useState(false);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [shareLoading, setShareLoading] = useState(false);
+
+  // Export modal state
+  const [exportOpen, setExportOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportStage, setExportStage] = useState('');
+  const [exportAspect, setExportAspect] = useState<'16:9' | '9:16'>('16:9');
+  const [exportResult, setExportResult] = useState<VideoExportResult | null>(null);
+  const [exportAudioResult, setExportAudioResult] = useState<AudioExportResult | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  const objectUrlRef = useRef<string | null>(null);
+
+  const setManagedAudioBlob = useCallback((blob: Blob) => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    const url = URL.createObjectURL(blob);
+    objectUrlRef.current = url;
+    setActiveAudioUrl(url);
+    setActiveAudioBlob(blob);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+    };
+  }, []);
+
+  const handleLoadSample = useCallback(async () => {
+    setErrorMessage(null);
+    setShareUrl(null);
+    setShareError(null);
+    setSunoCoverDataUrl(null);
+    const { project: sampleProj, audioBlob } = buildSampleProject();
+    const decoded = await decodeAudioSummary(audioBlob);
+    setManagedAudioBlob(audioBlob);
+    setActiveAudioBuffer(decoded.audioBuffer);
+    setActivePeaks(decoded.peaks);
+    setProject(sampleProj);
+    setMode('player');
+  }, [setManagedAudioBlob]);
+
+  // Handle ?share=<id> or ?autostart=1 on mount
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const shareId = params.get('share');
+    const autostart = params.get('autostart');
+
+    if (shareId) {
+      setShareLoading(true);
+      setMode('share');
+      (async () => {
+        try {
+          const res = await fetch(`/api/shares/${encodeURIComponent(shareId)}`);
+          const data = await safeParseApiJson<{
+            id: string;
+            title: string;
+            artist?: string;
+            rawLyrics: string;
+            duration: number;
+            lines: LyricVideoProject['lines'];
+            analysis: LyricVideoProject['analysis'];
+            timingOffset?: number;
+            customBackground?: LyricVideoProject['customBackground'];
+            createdAt: string;
+            audioUrl: string;
+            error?: string;
+          }>(res, '无法加载分享作品');
+          if (!res.ok) {
+            throw new Error(data?.error || '无法加载分享作品。');
+          }
+          const audioResp = await fetch(data.audioUrl);
+          if (!audioResp.ok) {
+            throw new Error('音频文件加载失败。');
+          }
+          const blob = await audioResp.blob();
+          const decoded = await decodeAudioSummary(blob);
+          setManagedAudioBlob(blob);
+          setActiveAudioBuffer(decoded.audioBuffer);
+          setActivePeaks(decoded.peaks);
+          setProject({
+            id: data.id,
+            title: data.title,
+            artist: data.artist,
+            rawLyrics: data.rawLyrics,
+            lyricsSource: (data as { lyricsSource?: 'user' | 'auto' }).lyricsSource || 'user',
+            duration: data.duration || decoded.duration,
+            lines: data.lines,
+            analysis: data.analysis,
+            timingOffset: data.timingOffset || 0,
+            customBackground: data.customBackground || { type: 'theme' },
+            createdAt: data.createdAt,
+          });
+        } catch (err: unknown) {
+          setErrorMessage((err as Error)?.message || '无法加载分享链接。');
+        } finally {
+          setShareLoading(false);
+        }
+      })();
+      return;
+    }
+
+    if (autostart === '1') {
+      handleLoadSample();
+    }
+  }, [handleLoadSample, setManagedAudioBlob]);
+
+  const handleSelectLyricFile = async (file: File) => {
+    setErrorMessage(null);
+    try {
+      const rawText = await file.text();
+      if (!rawText.trim()) {
+        setErrorMessage('歌词文件内容为空，请上传包含歌词的 TXT 文件。');
+        return;
+      }
+      setLyricFile({ name: file.name, rawText });
+    } catch {
+      setErrorMessage('读取歌词文件失败，请确认文件为 UTF-8 编码的 TXT 文本。');
+    }
+  };
+
+  const uploadPreviewUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (uploadPreviewUrlRef.current) {
+        URL.revokeObjectURL(uploadPreviewUrlRef.current);
+      }
+    };
+  }, []);
+
+  const handleSelectAudioFile = async (file: File) => {
+    setErrorMessage(null);
+    setSunoCoverDataUrl(null);
+    try {
+      const decoded = await decodeAudioSummary(file);
+      if (uploadPreviewUrlRef.current) {
+        URL.revokeObjectURL(uploadPreviewUrlRef.current);
+      }
+      const previewUrl = URL.createObjectURL(file);
+      uploadPreviewUrlRef.current = previewUrl;
+
+      setAudioFileState({
+        name: file.name,
+        blob: file,
+        previewUrl,
+        mimeType: file.type || 'audio/mp3',
+        duration: decoded.duration,
+        peaks: decoded.peaks,
+        audioBuffer: decoded.audioBuffer,
+      });
+    } catch {
+      setErrorMessage('音频解码失败，请确认文件是有效的 MP3 或常见音频格式。');
+    }
+  };
+
+  const ensureServerAudioId = useCallback(
+    async (
+      state: NonNullable<typeof audioFileState>,
+      onProgress?: (msg: string) => void,
+    ): Promise<string> => {
+      if (state.serverAudioId) return state.serverAudioId;
+
+      const chunkSize = 512 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(state.blob.size / chunkSize));
+      const uploadId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
+      let serverAudioId = '';
+      for (let idx = 0; idx < totalChunks; idx += 1) {
+        onProgress?.(
+          totalChunks > 1
+            ? `正在分片上传音频 (${idx + 1}/${totalChunks})...`
+            : '正在上传音频...',
+        );
+        const slice = state.blob.slice(idx * chunkSize, (idx + 1) * chunkSize);
+        const chunkBase64 = await blobToBase64(slice);
+        const res = await fetch('/api/upload-audio/chunk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId,
+            chunkIndex: idx,
+            totalChunks,
+            chunkBase64,
+            mimeType: state.mimeType,
+            fileName: state.name,
+          }),
+        });
+        const data = await safeParseApiJson<{
+          complete?: boolean;
+          serverAudioId?: string;
+          error?: string;
+        }>(res, '上传音频分片失败');
+        if (!res.ok) {
+          throw new Error(data?.error || '上传音频失败，请重试。');
+        }
+        if (data.serverAudioId) {
+          serverAudioId = data.serverAudioId;
+        }
+      }
+
+      if (!serverAudioId) {
+        throw new Error('音频上传未完成，请重试。');
+      }
+      setAudioFileState((prev) => (prev && prev.blob === state.blob ? { ...prev, serverAudioId } : prev));
+      return serverAudioId;
+    },
+    [],
+  );
+
+  const handleImportSuno = async (rawUrl: string) => {
+    setErrorMessage(null);
+    setIsImportingSuno(true);
+    try {
+      const resp = await fetch('/api/import-suno', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: rawUrl }),
+      });
+      const data = await safeParseApiJson<{
+        sunoTitle?: string;
+        fileName?: string;
+        mimeType?: string;
+        serverAudioId?: string;
+        serverAudioUrl?: string;
+        audioBase64?: string;
+        coverDataUrl?: string | null;
+        error?: string;
+      }>(resp, 'Suno 链接解析失败');
+      if (!resp.ok) {
+        throw new Error(data?.error || 'Suno 链接解析失败，请确认链接公开有效。');
+      }
+
+      let blob: Blob;
+      if (data.serverAudioUrl) {
+        const audioResp = await fetch(data.serverAudioUrl);
+        if (!audioResp.ok) {
+          throw new Error(`下载已解析的 Suno 音频失败（HTTP ${audioResp.status}）。`);
+        }
+        blob = await audioResp.blob();
+      } else if (data.audioBase64) {
+        const binStr = atob(data.audioBase64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i += 1) {
+          bytes[i] = binStr.charCodeAt(i);
+        }
+        blob = new Blob([bytes], { type: data.mimeType || 'audio/mp3' });
+      } else {
+        throw new Error('未返回有效的音频流，请重试。');
+      }
+
+      const decoded = await decodeAudioSummary(blob);
+
+      if (uploadPreviewUrlRef.current) {
+        URL.revokeObjectURL(uploadPreviewUrlRef.current);
+      }
+      const previewUrl = URL.createObjectURL(blob);
+      uploadPreviewUrlRef.current = previewUrl;
+
+      setSunoCoverDataUrl(data.coverDataUrl || null);
+      setAudioFileState({
+        name: data.sunoTitle ? `${data.sunoTitle} (Suno)` : data.fileName || 'suno-track.mp3',
+        blob,
+        previewUrl,
+        mimeType: data.mimeType || 'audio/mp3',
+        duration: decoded.duration,
+        peaks: decoded.peaks,
+        audioBuffer: decoded.audioBuffer,
+        serverAudioId: data.serverAudioId,
+      });
+    } catch (err: unknown) {
+      setErrorMessage((err as Error)?.message || '导入 Suno 音频失败，请重试或直接上传 MP3。');
+    } finally {
+      setIsImportingSuno(false);
+    }
+  };
+
+  const handleGenerate = async () => {
+    if (!audioFileState) return;
+    setErrorMessage(null);
+    setShareUrl(null);
+    setShareError(null);
+    setIsGenerating(true);
+
+    try {
+      const hasUserLyrics = Boolean(lyricFile && lyricFile.rawText.trim());
+      const parsedUserLines = hasUserLyrics ? parseLyrics(lyricFile!.rawText) : [];
+      const indexedLyrics = hasUserLyrics ? buildIndexedLyricsPromptPayload(parsedUserLines) : [];
+
+      setGenerationStage(
+        hasUserLyrics ? '正在解析原稿歌词结构...' : '正在准备音频以识别歌词...',
+      );
+
+      let serverAudioId = await ensureServerAudioId(audioFileState, setGenerationStage);
+
+      setGenerationStage(
+        hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
+      );
+      let startResp = await fetch('/api/align/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverAudioId,
+          mimeType: audioFileState.mimeType,
+          duration: audioFileState.duration,
+          indexedLyrics,
+          fileName: audioFileState.name,
+        }),
+      });
+
+      if (startResp.status === 410) {
+        serverAudioId = await ensureServerAudioId(
+          { ...audioFileState, serverAudioId: undefined },
+          setGenerationStage,
+        );
+        startResp = await fetch('/api/align/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            serverAudioId,
+            mimeType: audioFileState.mimeType,
+            duration: audioFileState.duration,
+            indexedLyrics,
+            fileName: audioFileState.name,
+          }),
+        });
+      }
+
+      const startData = await safeParseApiJson<{
+        jobId?: string;
+        stage?: string;
+        error?: string;
+      }>(startResp, '发起音频对齐请求失败');
+      if (!startResp.ok || !startData.jobId) {
+        throw new Error(startData?.error || '发起音频对齐请求失败，请稍后重试。');
+      }
+
+      if (startData.stage) {
+        setGenerationStage(startData.stage);
+      }
+
+      let apiResult: AlignmentApiResponse | null = null;
+      const deadline = Date.now() + 180_000;
+      let consecutivePollErrors = 0;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+          const statusResp = await fetch(`/api/align/status/${encodeURIComponent(startData.jobId)}`);
+          const statusData = await safeParseApiJson<{
+            status: 'pending' | 'completed' | 'failed';
+            stage?: string;
+            result?: AlignmentApiResponse;
+            error?: string;
+          }>(statusResp, '查询音频对齐进度失败');
+
+          if (!statusResp.ok) {
+            if (statusResp.status >= 500 && consecutivePollErrors < 3) {
+              consecutivePollErrors += 1;
+              continue;
+            }
+            throw new Error(statusData?.error || '查询对齐状态失败，请重试。');
+          }
+          consecutivePollErrors = 0;
+          if (statusData.stage) {
+            setGenerationStage(statusData.stage);
+          }
+          if (statusData.status === 'completed' && statusData.result) {
+            apiResult = statusData.result;
+            break;
+          }
+          if (statusData.status === 'failed') {
+            throw new Error(statusData.error || '音频对齐失败，请重试。');
+          }
+        } catch (pollErr: unknown) {
+          if (consecutivePollErrors < 3 && (pollErr as Error)?.message?.includes('非 JSON 响应')) {
+            consecutivePollErrors += 1;
+            continue;
+          }
+          throw pollErr;
+        }
+      }
+
+      if (!apiResult) {
+        throw new Error('音频对齐处理超时，请稍后重试。');
+      }
+
+      const effectiveRawLyrics = hasUserLyrics
+        ? lyricFile!.rawText
+        : apiResult.recognizedRawLyrics || '';
+      if (!effectiveRawLyrics.trim()) {
+        throw new Error('未能从音频中识别出清晰歌词，请尝试上传 .txt 歌词文件。');
+      }
+
+      const effectiveParsedLines = hasUserLyrics
+        ? parsedUserLines
+        : parseLyrics(effectiveRawLyrics);
+      const effectiveSource = hasUserLyrics ? 'user' : apiResult.lyricsSource || 'auto';
+
+      const alignedLines = applyAlignmentResponse(
+        effectiveParsedLines,
+        apiResult.lines || [],
+        audioFileState.duration,
+      );
+
+      const resolvedTitle =
+        songTitle.trim() || apiResult.analysis?.songTitleGuess?.trim() || '未命名作品';
+
+      const builtProject: LyricVideoProject = {
+        title: resolvedTitle,
+        rawLyrics: effectiveRawLyrics,
+        lyricsSource: effectiveSource,
+        duration: audioFileState.duration,
+        lines: alignedLines,
+        analysis: apiResult.analysis,
+        timingOffset: 0,
+        customBackground: { type: 'theme' },
+        createdAt: new Date().toISOString(),
+      };
+
+      setManagedAudioBlob(audioFileState.blob);
+      setActiveAudioBuffer(audioFileState.audioBuffer);
+      setActivePeaks(audioFileState.peaks);
+      setProject(builtProject);
+      setMode('player');
+    } catch (err: unknown) {
+      setErrorMessage((err as Error)?.message || '生成歌词视频时发生错误，请重试。');
+    } finally {
+      setIsGenerating(false);
+      setGenerationStage('');
+    }
+  };
+
+  const handleCreateShareLink = async () => {
+    if (!project || !activeAudioBlob) return;
+    setIsSharing(true);
+    setShareError(null);
+    try {
+      let serverAudioId = audioFileState?.blob === activeAudioBlob ? audioFileState.serverAudioId : undefined;
+      if (!serverAudioId) {
+        const chunkSize = 512 * 1024;
+        const totalChunks = Math.max(1, Math.ceil(activeAudioBlob.size / chunkSize));
+        const uploadId = `share_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        for (let idx = 0; idx < totalChunks; idx += 1) {
+          const chunkBase64 = await blobToBase64(
+            activeAudioBlob.slice(idx * chunkSize, (idx + 1) * chunkSize),
+          );
+          const upRes = await fetch('/api/upload-audio/chunk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              uploadId,
+              chunkIndex: idx,
+              totalChunks,
+              chunkBase64,
+              mimeType: activeAudioBlob.type || 'audio/mp3',
+              fileName: `${project.title}.mp3`,
+            }),
+          });
+          const upData = await safeParseApiJson<{ serverAudioId?: string; error?: string }>(
+            upRes,
+            '上传分享音频失败',
+          );
+          if (!upRes.ok) {
+            throw new Error(upData?.error || '上传分享音频失败。');
+          }
+          if (upData.serverAudioId) {
+            serverAudioId = upData.serverAudioId;
+          }
+        }
+      }
+
+      const res = await fetch('/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: project.title,
+          artist: project.artist,
+          rawLyrics: project.rawLyrics,
+          lyricsSource: project.lyricsSource || 'user',
+          duration: project.duration,
+          lines: project.lines,
+          analysis: project.analysis,
+          timingOffset: project.timingOffset,
+          customBackground: project.customBackground || { type: 'theme' },
+          serverAudioId,
+          mimeType: activeAudioBlob.type || 'audio/mp3',
+        }),
+      });
+      const data = await safeParseApiJson<{ sharePath?: string; error?: string }>(
+        res,
+        '生成分享链接失败',
+      );
+      if (!res.ok || !data.sharePath) {
+        throw new Error(data?.error || '生成分享链接失败。');
+      }
+      const resolvedUrl = `${window.location.origin}${data.sharePath}`;
+      setShareUrl(resolvedUrl);
+    } catch (err: unknown) {
+      setShareError((err as Error)?.message || '生成分享链接失败，请重试。');
+    } finally {
+      setIsSharing(false);
+    }
+  };
+
+  const triggerBlobDownload = (blob: Blob, fileName: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+
+  const triggerExportDownloads = (
+    videoResult: VideoExportResult,
+    audioResult: AudioExportResult | null,
+  ) => {
+    triggerBlobDownload(videoResult.blob, videoResult.fileName);
+    if (audioResult) {
+      setTimeout(() => {
+        triggerBlobDownload(audioResult.blob, audioResult.fileName);
+      }, 250);
+    }
+  };
+
+  const handleExportStandaloneMp3 = async () => {
+    if (!audioFileState || isExportingMp3 || isGenerating) return;
+    setErrorMessage(null);
+    setIsExportingMp3(true);
+    try {
+      const resolvedTitle = resolveStandaloneAudioTitle(songTitle, audioFileState.name);
+      const mp3Result = await exportAudioAsMp3({
+        projectTitle: resolvedTitle,
+        audioBuffer: audioFileState.audioBuffer,
+        sourceBlob: audioFileState.blob,
+      });
+      triggerBlobDownload(mp3Result.blob, mp3Result.fileName);
+    } catch (err: unknown) {
+      setErrorMessage((err as Error)?.message || '生成 MP3 音频失败，请重试。');
+    } finally {
+      setIsExportingMp3(false);
+    }
+  };
+
+  const handleStartExport = async () => {
+    if (!project || !activeAudioBuffer) return;
+    setExportError(null);
+    setExportResult(null);
+    setExportAudioResult(null);
+    setIsExporting(true);
+    setExportProgress(0.02);
+    setExportStage('正在准备音画渲染...');
+
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    try {
+      const width = exportAspect === '16:9' ? 1280 : 720;
+      const height = exportAspect === '16:9' ? 720 : 1280;
+
+      const result = await exportLyricVideo({
+        project,
+        audioBuffer: activeAudioBuffer,
+        peaks: activePeaks,
+        width,
+        height,
+        fps: 30,
+        signal: controller.signal,
+        onProgress: (ratio, label) => {
+          setExportProgress(0.02 + ratio * 0.9);
+          setExportStage(label);
+        },
+      });
+
+      setExportProgress(0.93);
+      setExportStage('正在准备完整 MP3 音轨...');
+
+      const audioResult = await exportAudioAsMp3({
+        projectTitle: project.title,
+        audioBuffer: activeAudioBuffer,
+        sourceBlob: activeAudioBlob,
+        signal: controller.signal,
+        onProgress: (ratio, label) => {
+          setExportProgress(0.92 + ratio * 0.08);
+          setExportStage(label);
+        },
+      });
+
+      setExportProgress(1);
+      setExportResult(result);
+      setExportAudioResult(audioResult);
+      triggerExportDownloads(result, audioResult);
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        setExportError((err as Error)?.message || '视频导出失败，请重试。');
+      }
+    } finally {
+      setIsExporting(false);
+      exportAbortRef.current = null;
+    }
+  };
+
+  const handleGoCreate = () => {
+    if (window.location.search.includes('share=')) {
+      window.history.replaceState({}, '', '/');
+    }
+    setErrorMessage(null);
+    setShareUrl(null);
+    setShareError(null);
+    setMode('create');
+  };
+
+  const handleScrollGuide = () => {
+    if (mode !== 'create') {
+      handleGoCreate();
+      setTimeout(() => {
+        document.getElementById('sync-guide')?.scrollIntoView({ behavior: 'smooth' });
+      }, 60);
+    } else {
+      document.getElementById('sync-guide')?.scrollIntoView({ behavior: 'smooth' });
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0A0A0C] text-[#F4F2ED]">
+      <TopBar
+        mode={mode}
+        onGoCreate={handleGoCreate}
+        onLoadSample={handleLoadSample}
+        onScrollGuide={handleScrollGuide}
+      />
+
+      {mode === 'create' && (
+        <UploadStage
+          songTitle={songTitle}
+          lyricFile={lyricFile}
+          audioFile={
+            audioFileState
+              ? {
+                  name: audioFileState.name,
+                  previewUrl: audioFileState.previewUrl,
+                  duration: audioFileState.duration,
+                  peaks: audioFileState.peaks,
+                  sizeBytes: audioFileState.blob.size,
+                }
+              : null
+          }
+          isImportingSuno={isImportingSuno}
+          isGenerating={isGenerating}
+          isExportingMp3={isExportingMp3}
+          generationStage={generationStage}
+          errorMessage={errorMessage}
+          onChangeSongTitle={setSongTitle}
+          onSelectLyricFile={handleSelectLyricFile}
+          onClearLyricFile={() => setLyricFile(null)}
+          onSelectAudioFile={handleSelectAudioFile}
+          onImportSuno={handleImportSuno}
+          onGenerate={handleGenerate}
+          onExportMp3={handleExportStandaloneMp3}
+          onLoadSample={handleLoadSample}
+          onClearError={() => setErrorMessage(null)}
+        />
+      )}
+
+      {(mode === 'player' || mode === 'share') && (
+        <>
+          {shareLoading ? (
+            <div className="mx-auto flex max-w-2xl flex-col items-center justify-center gap-4 py-28 text-center">
+              <Loader2 className="h-7 w-7 animate-spin text-[#E04F33]" />
+              <p className="text-sm text-[#A1A1AA]">正在载入分享的歌词动态视频...</p>
+            </div>
+          ) : project && activeAudioUrl ? (
+            <VideoPlayerStage
+              project={project}
+              audioUrl={activeAudioUrl}
+              peaks={activePeaks}
+              sunoCoverDataUrl={sunoCoverDataUrl}
+              isShareView={mode === 'share'}
+              isSharing={isSharing}
+              shareUrl={shareUrl}
+              shareError={shareError}
+              onUpdateProject={(updated) => setProject(updated)}
+              onOpenExport={() => {
+                setExportResult(null);
+                setExportAudioResult(null);
+                setExportError(null);
+                setExportOpen(true);
+              }}
+              onCreateShareLink={handleCreateShareLink}
+            />
+          ) : (
+            <div className="mx-auto flex max-w-lg flex-col items-center justify-center gap-4 py-24 text-center">
+              <AlertCircle className="h-8 w-8 text-red-400" />
+              <p className="text-sm text-red-200">{errorMessage || '未能加载该作品。'}</p>
+              <button
+                type="button"
+                onClick={handleGoCreate}
+                className="rounded-lg bg-[#E04F33] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#C94329] cursor-pointer"
+              >
+                返回制作台
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      <ExportModal
+        open={exportOpen}
+        isExporting={isExporting}
+        progress={exportProgress}
+        stageLabel={exportStage}
+        aspect={exportAspect}
+        result={exportResult}
+        audioResult={exportAudioResult}
+        error={exportError}
+        onChangeAspect={setExportAspect}
+        onStartExport={handleStartExport}
+        onCancelExport={() => exportAbortRef.current?.abort()}
+        onDownloadResult={() => exportResult && triggerExportDownloads(exportResult, exportAudioResult)}
+        onClose={() => setExportOpen(false)}
+      />
+    </div>
+  );
+}
