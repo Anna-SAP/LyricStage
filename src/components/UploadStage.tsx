@@ -76,9 +76,12 @@ export function UploadStage({
     if (!lyricFile) return null;
     const parsed = parseLyrics(lyricFile.rawText);
     const nonBlankLines = parsed.filter((l) => !l.isBlank && !l.isDirective).length;
+    const bilingualCount = parsed.filter(
+      (l) => !l.isBlank && !l.isDirective && Boolean(l.translation?.trim()),
+    ).length;
     const directiveCount = countDirectiveLines(parsed);
     const units = countSpeakableUnits(parsed);
-    return { parsed, nonBlankLines, directiveCount, units };
+    return { parsed, nonBlankLines, bilingualCount, directiveCount, units };
   }, [lyricFile]);
 
   // Reset audio preview state when audio file changes
@@ -248,7 +251,7 @@ export function UploadStage({
                     <FileText className="h-5 w-5" />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[#F4F2ED]">
+                    <div className="text-sm font-semibold text-[#F4F2ED] truncate">
                       {lyricFile ? lyricFile.name : '第一步：上传歌词文本（.txt，可选）'}
                     </div>
                     {lyricFile && lyricStats ? (
@@ -256,6 +259,14 @@ export function UploadStage({
                         <span>{lyricStats.nonBlankLines} 行演唱歌词</span>
                         <span aria-hidden="true">·</span>
                         <span>{lyricStats.units} 个逐字单元</span>
+                        {lyricStats.bilingualCount > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#F4F2ED]/85">
+                              双语 {lyricStats.bilingualCount} 行
+                            </span>
+                          </>
+                        )}
                         {lyricStats.directiveCount > 0 && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -308,6 +319,14 @@ export function UploadStage({
                             <span className="shrink-0 text-[11px] text-[#71717A]/80">
                               标注不入画面
                             </span>
+                          </div>
+                        );
+                      }
+                      if (line.translation) {
+                        return (
+                          <div key={line.lineIndex} className="py-0.5">
+                            <div className="text-[#D4D4D8]">{line.originalText}</div>
+                            <div className="text-[11px] text-[#A1A1AA]">{line.translation}</div>
                           </div>
                         );
                       }

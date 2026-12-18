@@ -10,6 +10,9 @@ import {
   countDirectiveLines,
   getVisibleLyricLineText,
   formatRecognizedLyricsText,
+  splitBilingualLyricLine,
+  hasBilingualTranslations,
+  resolveBilingualDisplayMode,
 } from './lyrics';
 
 test('lossless roundtrip for mixed Chinese, English, punctuation, and blank lines', () => {
@@ -106,5 +109,102 @@ test('formatRecognizedLyricsText cleans ASR noise, strips timestamps/tags, and s
       '不留一点遗憾。',
     ].join('\n'),
   );
+});
+
+test('splitBilingualLyricLine and parseLyrics handle standard, single-lang, multi-separator, directive, and empty-translation lines', () => {
+  // 1. Standard bilingual line
+  assert.deepEqual(
+    splitBilingualLyricLine('You left the porch light on again / 你又忘了关掉门廊的灯'),
+    {
+      originalText: 'You left the porch light on again',
+      translation: '你又忘了关掉门廊的灯',
+    },
+  );
+
+  // 2. Line without separator (including slash without spaces)
+  assert.deepEqual(splitBilingualLyricLine('Plain monolingual line a/b'), {
+    originalText: 'Plain monolingual line a/b',
+  });
+
+  // 3. Multiple separators: only split on first ' / ', keep remaining in translation
+  assert.deepEqual(splitBilingualLyricLine('Part one / 第一段 / 补充说明'), {
+    originalText: 'Part one',
+    translation: '第一段 / 补充说明',
+  });
+
+  // 4. Empty translation
+  assert.deepEqual(splitBilingualLyricLine('Hello world /   '), {
+    originalText: 'Hello world',
+    translation: undefined,
+  });
+
+  // 5. Full parseLyrics integration including directive lines & Gemini payload exclusion
+  const raw = [
+    '[Intro / Soft Piano]',
+    'You left the porch light on again / 你又忘了关掉门廊的灯',
+    'Single line without translation',
+    'First part / 译文一 / 译文二',
+    'Empty translation line / ',
+  ].join('\n');
+
+  const parsed = parseLyrics(raw);
+  assert.equal(reconstructLyrics(parsed), raw);
+  assert.equal(parsed.length, 5);
+
+  // Directive line never splits
+  assert.equal(parsed[0].isDirective, true);
+  assert.equal(parsed[0].translation, undefined);
+
+  // Bilingual line keeps both fields on same line object and tokenizes ONLY originalText
+  assert.equal(parsed[1].originalText, 'You left the porch light on again');
+  assert.equal(parsed[1].translation, '你又忘了关掉门廊的灯');
+  assert.equal(getVisibleLyricLineText(parsed[1].tokens), 'You left the porch light on again');
+
+  // Monolingual line
+  assert.equal(parsed[2].originalText, 'Single line without translation');
+  assert.equal(parsed[2].translation, undefined);
+
+  // Multiple separators
+  assert.equal(parsed[3].originalText, 'First part');
+  assert.equal(parsed[3].translation, '译文一 / 译文二');
+  assert.equal(getVisibleLyricLineText(parsed[3].tokens), 'First part');
+
+  // Empty translation does not leak '/' into original tokens
+  assert.equal(parsed[4].originalText, 'Empty translation line');
+  assert.equal(parsed[4].translation, undefined);
+  assert.equal(getVisibleLyricLineText(parsed[4].tokens), 'Empty translation line');
+
+  // Gemini prompt payload contains ONLY original words/lines
+  const promptPayload = buildIndexedLyricsPromptPayload(parsed);
+  assert.equal(promptPayload.length, 4);
+  for (const item of promptPayload) {
+    assert.equal(item.text.includes('你又忘了'), false);
+    assert.equal(item.text.includes('译文'), false);
+    assert.equal(item.text.includes('/'), false);
+  }
+});
+
+test('parses attached Keep_One_Chair_Beside_the_Door bilingual fixture cleanly', () => {
+  const samplePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Keep_One_Chair_Beside_the_Door_bilingual_lyrics_15854348.txt',
+  );
+  const raw = fs.readFileSync(samplePath, 'utf-8');
+  const parsed = parseLyrics(raw);
+
+  assert.equal(reconstructLyrics(parsed), raw);
+  assert.equal(hasBilingualTranslations(parsed), true);
+  assert.equal(resolveBilingualDisplayMode(undefined, parsed), 'bilingual');
+  assert.equal(resolveBilingualDisplayMode('translation', parsed), 'translation');
+
+  const firstSpoken = parsed.find((l) => !l.isBlank && !l.isDirective)!;
+  assert.equal(firstSpoken.originalText, 'You left the porch light on again');
+  assert.equal(firstSpoken.translation, '你又忘了关掉门廊的灯');
+
+  // Monolingual lines automatically degrade to 'original'
+  const mono = parseLyrics('只有单语歌词');
+  assert.equal(hasBilingualTranslations(mono), false);
+  assert.equal(resolveBilingualDisplayMode('bilingual', mono), 'original');
+  assert.equal(resolveBilingualDisplayMode('translation', mono), 'original');
 });
 

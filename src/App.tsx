@@ -8,7 +8,11 @@ import { UploadStage } from './components/UploadStage';
 import { VideoPlayerStage } from './components/VideoPlayerStage';
 import { applyAlignmentResponse } from './core/alignment';
 import { normalizeLyricPosition } from './core/lyricPosition';
-import { buildIndexedLyricsPromptPayload, parseLyrics } from './core/lyrics';
+import {
+  buildIndexedLyricsPromptPayload,
+  parseLyrics,
+  resolveBilingualDisplayMode,
+} from './core/lyrics';
 import {
   exportAudioAsMp3,
   resolveStandaloneAudioTitle,
@@ -131,6 +135,7 @@ export default function App() {
             analysis: LyricVideoProject['analysis'];
             timingOffset?: number;
             lyricPosition?: LyricVideoProject['lyricPosition'];
+            bilingualDisplayMode?: LyricVideoProject['bilingualDisplayMode'];
             customBackground?: LyricVideoProject['customBackground'];
             createdAt: string;
             audioUrl: string;
@@ -159,6 +164,10 @@ export default function App() {
             analysis: data.analysis,
             timingOffset: data.timingOffset || 0,
             lyricPosition: normalizeLyricPosition(data.lyricPosition),
+            bilingualDisplayMode: resolveBilingualDisplayMode(
+              data.bilingualDisplayMode,
+              data.lines,
+            ),
             customBackground: data.customBackground || { type: 'theme' },
             createdAt: data.createdAt,
           });
@@ -485,6 +494,7 @@ export default function App() {
         analysis: apiResult.analysis,
         timingOffset: 0,
         lyricPosition: 'center',
+        bilingualDisplayMode: resolveBilingualDisplayMode('bilingual', alignedLines),
         customBackground: { type: 'theme' },
         createdAt: new Date().toISOString(),
       };
@@ -554,6 +564,10 @@ export default function App() {
           analysis: project.analysis,
           timingOffset: project.timingOffset,
           lyricPosition: normalizeLyricPosition(project.lyricPosition),
+          bilingualDisplayMode: resolveBilingualDisplayMode(
+            project.bilingualDisplayMode,
+            project.lines,
+          ),
           customBackground: project.customBackground || { type: 'theme' },
           serverAudioId,
           mimeType: activeAudioBlob.type || 'audio/mp3',

@@ -18,13 +18,28 @@ import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
 import { getActiveLyricState } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
 import { getLyricPositionLabel, normalizeLyricPosition } from '../core/lyricPosition';
-import { getVisibleLyricLineText } from '../core/lyrics';
+import {
+  getVisibleLyricLineText,
+  hasBilingualTranslations,
+  resolveBilingualDisplayMode,
+} from '../core/lyrics';
 import { getVisualTheme } from '../core/themes';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
-import type { CustomBackground, LyricPosition, LyricVideoProject } from '../types/lyricVideo';
+import type {
+  BilingualDisplayMode,
+  CustomBackground,
+  LyricPosition,
+  LyricVideoProject,
+} from '../types/lyricVideo';
 import { BackgroundDrawer } from './BackgroundDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { TimingDrawer } from './TimingDrawer';
+
+const BILINGUAL_MODE_OPTIONS: ReadonlyArray<{ id: BilingualDisplayMode; label: string }> = [
+  { id: 'bilingual', label: '双语' },
+  { id: 'original', label: '仅原文' },
+  { id: 'translation', label: '仅译文' },
+];
 
 interface VideoPlayerStageProps {
   project: LyricVideoProject;
@@ -307,13 +322,50 @@ export function VideoPlayerStage({
     onUpdateProject({ ...project, lines: updatedLines });
   };
 
+  const handleUpdateTranslation = (lineIndex: number, nextTranslation: string | undefined) => {
+    const updatedLines = project.lines.map((line) =>
+      line.lineIndex === lineIndex ? { ...line, translation: nextTranslation } : line,
+    );
+    const hadBilingual = hasBilingualTranslations(project.lines);
+    const nowHasBilingual = hasBilingualTranslations(updatedLines);
+    let nextMode = project.bilingualDisplayMode;
+    if (!hadBilingual && nowHasBilingual && (!nextMode || nextMode === 'original')) {
+      nextMode = 'bilingual';
+    } else if (!nowHasBilingual) {
+      nextMode = 'original';
+    }
+    onUpdateProject({
+      ...project,
+      lines: updatedLines,
+      bilingualDisplayMode: nextMode,
+    });
+  };
+
+  const hasBilingual = hasBilingualTranslations(project.lines);
+  const effectiveDisplayMode = resolveBilingualDisplayMode(
+    project.bilingualDisplayMode,
+    project.lines,
+  );
+  const activeModeLabel =
+    BILINGUAL_MODE_OPTIONS.find((opt) => opt.id === effectiveDisplayMode)?.label || '仅原文';
+
   const activeLineObj = project.lines.find((l) => l.lineIndex === activeState.activeLineIndex);
+  const activeOriginalText = activeLineObj ? getVisibleLyricLineText(activeLineObj.tokens) : '';
+  const activeTranslationText = activeLineObj?.translation?.trim() || '';
+  const activeAccessibleLyricText = !activeLineObj
+    ? ''
+    : effectiveDisplayMode === 'translation'
+      ? activeTranslationText || activeOriginalText
+      : effectiveDisplayMode === 'bilingual' && activeTranslationText
+        ? `${activeOriginalText} / ${activeTranslationText}`
+        : activeOriginalText;
 
   return (
     <main
       data-stage={isShareView ? 'share' : 'player'}
       data-playing={isPlaying ? 'true' : 'false'}
       data-lyrics-source={project.lyricsSource || 'user'}
+      data-bilingual-mode={effectiveDisplayMode}
       className="mx-auto w-full max-w-5xl px-6 py-6"
     >
       <audio ref={audioRef} src={audioUrl} preload="auto" />
@@ -344,6 +396,12 @@ export function VideoPlayerStage({
             )}
             <span aria-hidden="true">·</span>
             <span>歌词位置：{getLyricPositionLabel(project.lyricPosition)}</span>
+            {hasBilingual && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>字幕：{activeModeLabel}</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span>{project.analysis?.moodLabelZh || '情绪适配'}</span>
             <span aria-hidden="true">·</span>
@@ -456,7 +514,7 @@ export function VideoPlayerStage({
           />
           {/* Accessible live lyric readout for screen readers & DOM verification */}
           <div className="sr-only" aria-live="polite" data-testid="active-lyric-text">
-            {activeLineObj ? getVisibleLyricLineText(activeLineObj.tokens) : ''}
+            {activeAccessibleLyricText}
           </div>
         </div>
 
@@ -492,6 +550,34 @@ export function VideoPlayerStage({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {hasBilingual && (
+              <div
+                role="group"
+                aria-label="双语显示模式"
+                className="mr-1 flex items-center rounded-lg border border-white/10 bg-[#0A0A0C] p-0.5"
+              >
+                {BILINGUAL_MODE_OPTIONS.map((opt) => {
+                  const selected = effectiveDisplayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() =>
+                        onUpdateProject({ ...project, bilingualDisplayMode: opt.id })
+                      }
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        selected
+                          ? 'bg-[#E04F33] text-white'
+                          : 'text-[#A1A1AA] hover:text-[#F4F2ED]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <button
               type="button"
               aria-label={isMuted ? '取消静音' : '静音'}
@@ -586,6 +672,7 @@ export function VideoPlayerStage({
             onUpdateProject({ ...project, timingOffset: nextOffset })
           }
           onNudgeLine={handleNudgeLine}
+          onUpdateTranslation={handleUpdateTranslation}
           onSeekTo={handleSeek}
         />
       )}

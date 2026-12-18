@@ -1,7 +1,8 @@
-import type { ParsedLine, ParsedToken } from '../types/lyricVideo';
+import type { BilingualDisplayMode, ParsedLine, ParsedToken } from '../types/lyricVideo';
 
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
 const LATIN_WORD_RE = /[A-Za-z0-9\u00C0-\u024F'’-]/;
+const BILINGUAL_SEPARATOR = ' / ';
 
 // Matches lines that consist purely of square-bracketed production/structure annotations,
 // e.g. "[Intro - wordless hum]", "[Verse 1 - intimate female vocal]", "[Break - ...]", "【副歌】"
@@ -12,6 +13,55 @@ const INLINE_BRACKET_RE = /\[[^\]\r\n]*\]|【[^】\r\n]*】/g;
 
 export function isDirectiveOnlyLine(rawText: string): boolean {
   return DIRECTIVE_LINE_RE.test(rawText);
+}
+
+/**
+ * Splits a single non-directive lyric line by the first `' / '` separator into
+ * `originalText` and optional `translation`. Any additional `' / '` separators
+ * remain part of `translation`. Lines without `' / '` return `translation: undefined`.
+ */
+export function splitBilingualLyricLine(rawText: string): {
+  originalText: string;
+  translation?: string;
+} {
+  const sepIdx = rawText.indexOf(BILINGUAL_SEPARATOR);
+  if (sepIdx <= 0) {
+    return { originalText: rawText };
+  }
+  const originalText = rawText.slice(0, sepIdx);
+  if (originalText.trim().length === 0) {
+    return { originalText: rawText };
+  }
+  const rawTranslation = rawText.slice(sepIdx + BILINGUAL_SEPARATOR.length).trim();
+  return {
+    originalText,
+    translation: rawTranslation.length > 0 ? rawTranslation : undefined,
+  };
+}
+
+export function hasBilingualTranslations(
+  lines: Array<{ isBlank?: boolean; isDirective?: boolean; translation?: string }>,
+): boolean {
+  return lines.some(
+    (l) => !l.isBlank && !l.isDirective && Boolean(l.translation && l.translation.trim().length > 0),
+  );
+}
+
+export function resolveBilingualDisplayMode(
+  requestedMode: BilingualDisplayMode | string | undefined | null,
+  lines: Array<{ isBlank?: boolean; isDirective?: boolean; translation?: string }>,
+): BilingualDisplayMode {
+  if (!hasBilingualTranslations(lines)) {
+    return 'original';
+  }
+  if (
+    requestedMode === 'bilingual' ||
+    requestedMode === 'original' ||
+    requestedMode === 'translation'
+  ) {
+    return requestedMode;
+  }
+  return 'bilingual';
 }
 
 /**
@@ -86,12 +136,15 @@ export function parseLyrics(rawLyrics: string): ParsedLine[] {
       continue;
     }
 
-    const tokens = tokenizeLine(rawText);
-    const isBlank = tokens.every((t) => !t.isSpeakable) && rawText.trim().length === 0;
+    const { originalText, translation } = splitBilingualLyricLine(rawText);
+    const tokens = tokenizeLine(originalText);
+    const isBlank = tokens.every((t) => !t.isSpeakable) && originalText.trim().length === 0;
 
     lines.push({
       lineIndex,
       rawText,
+      originalText,
+      translation,
       lineBreak,
       isBlank,
       isDirective: false,

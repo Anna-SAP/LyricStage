@@ -167,13 +167,19 @@ export function computeLyricStageLayout(params: {
   const safeBottom = height - (letterbox ? 106 * unit : 76 * unit);
 
   if (position === 'center') {
+    const activeCenterY = height * 0.49 + (1 - entryEase) * 18 * unit;
+    const minGap = 18 * unit;
+    const basePrevY = height * 0.30 - entryEase * 12 * unit;
+    const baseNextY = height * 0.69 + (1 - entryEase) * 10 * unit;
+    const maxPrevY = activeCenterY - activeHeight / 2 - minGap - prevHeight / 2;
+    const minNextY = activeCenterY + activeHeight / 2 + minGap + nextHeight / 2;
     return {
       align: staggeredSide ?? 'center',
       anchorCenterX: width / 2,
       maxTextWidth,
-      prevCenterY: height * 0.30 - entryEase * 12 * unit,
-      activeCenterY: height * 0.49 + (1 - entryEase) * 18 * unit,
-      nextCenterY: height * 0.69 + (1 - entryEase) * 10 * unit,
+      prevCenterY: Math.max(safeTop + prevHeight / 2, Math.min(basePrevY, maxPrevY)),
+      activeCenterY,
+      nextCenterY: Math.min(safeBottom - nextHeight / 2, Math.max(baseNextY, minNextY)),
       safeTop,
       safeBottom,
     };

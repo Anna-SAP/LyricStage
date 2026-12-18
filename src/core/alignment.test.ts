@@ -130,3 +130,23 @@ test('updateLineTiming scales tokens proportionally without altering text', () =
   assert.equal(shifted[0].tokens[shifted[0].tokens.length - 1].end, 8.0);
   assert.equal(reconstructLyrics(shifted), original);
 });
+
+test('applyAlignmentResponse and updateLineTiming preserve bilingual originalText and translation', () => {
+  const raw = '[Verse 1]\nYou left the porch light on again / 你又忘了关掉门廊的灯';
+  const parsed = parseLyrics(raw);
+  const aligned = applyAlignmentResponse(
+    parsed,
+    [{ lineIndex: 1, start: 2.0, end: 5.5 }],
+    12,
+  );
+
+  assert.equal(aligned[0].isDirective, true);
+  assert.equal(aligned[1].originalText, 'You left the porch light on again');
+  assert.equal(aligned[1].translation, '你又忘了关掉门廊的灯');
+  assert.equal(aligned[1].tokens.map((t) => t.raw).join(''), 'You left the porch light on again');
+
+  const nudged = updateLineTiming(aligned, 1, 2.5, 6.0, 12);
+  assert.equal(nudged[1].start, 2.5);
+  assert.equal(nudged[1].end, 6.0);
+  assert.equal(nudged[1].translation, '你又忘了关掉门廊的灯');
+});

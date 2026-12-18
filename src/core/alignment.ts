@@ -297,6 +297,8 @@ export function applyAlignmentResponse(
       return {
         lineIndex: parsed.lineIndex,
         rawText: parsed.rawText,
+        originalText: parsed.originalText,
+        translation: parsed.translation,
         lineBreak: parsed.lineBreak,
         isBlank: parsed.isBlank,
         isDirective: parsed.isDirective,
@@ -323,6 +325,8 @@ export function applyAlignmentResponse(
     return {
       lineIndex: parsed.lineIndex,
       rawText: parsed.rawText,
+      originalText: parsed.originalText,
+      translation: parsed.translation,
       lineBreak: parsed.lineBreak,
       isBlank: false,
       isDirective: false,

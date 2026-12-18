@@ -19,6 +19,8 @@ export interface ParsedToken {
 export interface ParsedLine {
   lineIndex: number;
   rawText: string;
+  originalText?: string;
+  translation?: string;
   lineBreak: string;
   isBlank: boolean;
   isDirective: boolean;
@@ -34,6 +36,8 @@ export interface AlignedToken extends ParsedToken {
 export interface AlignedLine {
   lineIndex: number;
   rawText: string;
+  originalText?: string;
+  translation?: string;
   lineBreak: string;
   isBlank: boolean;
   isDirective: boolean;
@@ -109,6 +113,8 @@ export type CustomBackground =
       blurPx: number;
     };
 
+export type BilingualDisplayMode = 'bilingual' | 'original' | 'translation';
+
 export interface LyricVideoProject {
   id?: string;
   title: string;
@@ -120,6 +126,7 @@ export interface LyricVideoProject {
   analysis: SongMoodAnalysis;
   timingOffset: number;
   lyricPosition?: LyricPosition;
+  bilingualDisplayMode?: BilingualDisplayMode;
   customBackground?: CustomBackground;
   createdAt: string;
 }

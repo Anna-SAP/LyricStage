@@ -12,6 +12,7 @@ interface TimingDrawerProps {
   onClose: () => void;
   onChangeOffset: (newOffset: number) => void;
   onNudgeLine: (lineIndex: number, deltaStart: number, deltaEnd: number) => void;
+  onUpdateTranslation?: (lineIndex: number, translation: string | undefined) => void;
   onSeekTo: (time: number) => void;
 }
 
@@ -24,6 +25,7 @@ export function TimingDrawer({
   onClose,
   onChangeOffset,
   onNudgeLine,
+  onUpdateTranslation,
   onSeekTo,
 }: TimingDrawerProps) {
   if (!open) return null;
@@ -41,13 +43,13 @@ export function TimingDrawer({
         <div>
           <h2 className="font-display text-base font-semibold text-[#F4F2ED]">
             {lyricsSource === 'auto'
-              ? '时间轴微调（音频自动识别歌词 · 仅供参考）'
-              : '时间轴微调（歌词文本严格锁定）'}
+              ? '时间轴微调与歌词编辑（音频自动识别歌词 · 仅供参考）'
+              : '时间轴微调与译文编辑（原文严格锁定）'}
           </h2>
           <p className="mt-0.5 text-xs text-[#A1A1AA]">
             {lyricsSource === 'auto'
-              ? '仅调整演唱出现时间，识别歌词仅供参考'
-              : '仅调整演唱出现时间，原稿文字与标点保持 100% 一致'}
+              ? '以行为单位同步调整演唱时间，可补充或修改译文，识别歌词仅供参考'
+              : '以行为单位同步调整演唱时间，原稿文字与标点保持 100% 一致，可查看或修改每行译文'}
           </p>
         </div>
 
@@ -96,25 +98,47 @@ export function TimingDrawer({
         </div>
       </div>
 
-      <div className="mt-4 max-h-72 overflow-y-auto divide-y divide-white/5">
+      <div className="mt-4 max-h-80 overflow-y-auto divide-y divide-white/5">
         {spokenLines.map((line) => {
           const isCurrent = line.lineIndex === activeLineIndex;
+          const originalLineText = line.originalText ?? getVisibleLyricLineText(line.tokens);
           return (
             <div
               key={line.lineIndex}
-              className={`flex flex-wrap items-center justify-between gap-4 py-2.5 px-2 rounded-lg transition-colors ${
+              className={`flex flex-wrap items-start justify-between gap-4 py-3 px-2 rounded-lg transition-colors ${
                 isCurrent ? 'bg-white/5' : ''
               }`}
             >
-              <button
-                type="button"
-                onClick={() => onSeekTo(Math.max(0, line.start + timingOffset))}
-                className="flex-1 min-w-[200px] text-left text-sm text-[#F4F2ED] hover:text-[#E04F33] transition-colors cursor-pointer"
-              >
-                {getVisibleLyricLineText(line.tokens)}
-              </button>
+              <div className="flex-1 min-w-[220px] space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => onSeekTo(Math.max(0, line.start + timingOffset))}
+                  className="block w-full text-left text-sm text-[#F4F2ED] hover:text-[#E04F33] transition-colors cursor-pointer"
+                >
+                  {originalLineText}
+                </button>
+                {onUpdateTranslation && (
+                  <input
+                    type="text"
+                    value={line.translation ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onUpdateTranslation(line.lineIndex, val.length > 0 ? val : undefined);
+                    }}
+                    onBlur={(e) => {
+                      const trimmed = e.target.value.trim();
+                      if (trimmed !== (line.translation ?? '')) {
+                        onUpdateTranslation(line.lineIndex, trimmed.length > 0 ? trimmed : undefined);
+                      }
+                    }}
+                    placeholder="添加或编辑该行译文（可选）"
+                    aria-label={`编辑第 ${line.lineIndex + 1} 行译文`}
+                    className="w-full rounded-md border border-white/10 bg-[#0A0A0C] px-2.5 py-1 text-xs text-[#D4D4D8] placeholder:text-[#71717A] transition-colors focus:border-[#E04F33] focus:outline-none"
+                  />
+                )}
+              </div>
 
-              <div className="flex items-center gap-3 text-xs font-mono text-[#A1A1AA] tabular-nums shrink-0">
+              <div className="flex items-center gap-3 pt-0.5 text-xs font-mono text-[#A1A1AA] tabular-nums shrink-0">
                 <span>
                   {formatTimecode(line.start + timingOffset, true)} →{' '}
                   {formatTimecode(line.end + timingOffset, true)}

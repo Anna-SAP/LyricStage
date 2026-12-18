@@ -5,12 +5,18 @@ import {
   computeLyricStageLayout,
   normalizeLyricPosition,
 } from '../core/lyricPosition';
+import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
 import {
   applySolidBackgroundContrast,
   getVisualTheme,
   type VisualThemeSpec,
 } from '../core/themes';
-import type { AlignedLine, AlignedToken, LyricVideoProject } from '../types/lyricVideo';
+import type {
+  AlignedLine,
+  AlignedToken,
+  BilingualDisplayMode,
+  LyricVideoProject,
+} from '../types/lyricVideo';
 
 export interface RenderFrameParams {
   ctx: CanvasRenderingContext2D;
@@ -549,11 +555,18 @@ function drawLyricLineBlock(
   tokenProgress: number,
   alpha: number,
   align: 'center' | 'left' | 'right' = 'center',
+  displayMode: BilingualDisplayMode = 'original',
 ) {
   if (alpha <= 0.01 || line.isBlank || line.isDirective) return;
 
+  const translationText = line.translation?.trim() || '';
+  const hasTranslation = translationText.length > 0;
+  const translationOnly = displayMode === 'translation' && hasTranslation;
+  const showSubTranslation =
+    displayMode === 'bilingual' && mode === 'active' && hasTranslation;
+
   const visibleTokens = line.tokens.filter((t) => !t.isDirectiveToken);
-  if (visibleTokens.length === 0) return;
+  if (!translationOnly && visibleTokens.length === 0) return;
 
   const fontWeight =
     mode === 'active'
@@ -568,9 +581,53 @@ function drawLyricLineBlock(
   ctx.textBaseline = 'alphabetic';
   ctx.globalAlpha = clamp(alpha, 0, 1);
 
+  if (translationOnly) {
+    const transTokens = tokenizeLine(translationText).map((t) => ({
+      ...t,
+      start: line.start,
+      end: line.end,
+    }));
+    const rows = layoutTokensIntoRows(ctx, transTokens, maxWidth, font);
+    const rowHeight = fontSize * 1.38;
+    const totalBlockHeight = rows.length * rowHeight;
+    let cursorY = centerY - totalBlockHeight / 2 + fontSize * 0.85;
+
+    for (const row of rows) {
+      let cursorX = centerX - row.totalWidth / 2;
+      if (align === 'left') cursorX = centerX - maxWidth / 2;
+      if (align === 'right') cursorX = centerX + maxWidth / 2 - row.totalWidth;
+
+      ctx.fillStyle = mode === 'active' ? theme.inkActive : theme.inkSecondary;
+      for (const metric of row.tokenMetrics) {
+        ctx.fillText(metric.token.raw, cursorX, cursorY);
+        cursorX += metric.fullWidth;
+      }
+      cursorY += rowHeight;
+    }
+
+    ctx.restore();
+    return;
+  }
+
   const rows = layoutTokensIntoRows(ctx, visibleTokens, maxWidth, font);
   const rowHeight = fontSize * 1.38;
-  const totalBlockHeight = rows.length * rowHeight;
+  const origBlockHeight = rows.length * rowHeight;
+
+  const subFontSize = Math.round(fontSize * 0.58);
+  const subFont = `500 ${subFontSize}px ${theme.fontLyric}`;
+  const subGap = Math.round(fontSize * 0.16);
+  const subRowHeight = subFontSize * 1.34;
+  const subRows = showSubTranslation
+    ? layoutTokensIntoRows(
+        ctx,
+        tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
+        maxWidth,
+        subFont,
+      )
+    : [];
+  const subBlockHeight = subRows.length > 0 ? subGap + subRows.length * subRowHeight : 0;
+
+  const totalBlockHeight = origBlockHeight + subBlockHeight;
   let cursorY = centerY - totalBlockHeight / 2 + fontSize * 0.85;
 
   for (const row of rows) {
@@ -597,12 +654,30 @@ function drawLyricLineBlock(
           tokState === 'active' ? tokenProgress : tokState === 'past' ? 1 : 0,
         );
       } else {
-        ctx.fillStyle = mode === 'prev' ? theme.inkSecondary : theme.inkSecondary;
+        ctx.fillStyle = theme.inkSecondary;
         ctx.fillText(metric.token.raw, cursorX, cursorY);
       }
       cursorX += metric.fullWidth;
     }
     cursorY += rowHeight;
+  }
+
+  if (subRows.length > 0) {
+    ctx.font = subFont;
+    ctx.fillStyle = theme.inkPast;
+    ctx.globalAlpha = clamp(alpha * 0.78, 0, 1);
+    let subY = cursorY - fontSize * 0.85 + subGap + subFontSize * 0.85;
+
+    for (const row of subRows) {
+      let cursorX = centerX - row.totalWidth / 2;
+      if (align === 'left') cursorX = centerX - maxWidth / 2;
+      if (align === 'right') cursorX = centerX + maxWidth / 2 - row.totalWidth;
+      for (const metric of row.tokenMetrics) {
+        ctx.fillText(metric.token.raw, cursorX, subY);
+        cursorX += metric.fullWidth;
+      }
+      subY += subRowHeight;
+    }
   }
 
   ctx.restore();
@@ -615,10 +690,16 @@ function measureLyricLineBlockHeight(
   fontSize: number,
   theme: VisualThemeSpec,
   mode: 'active' | 'prev' | 'next',
+  displayMode: BilingualDisplayMode = 'original',
 ): number {
   if (!line || line.isBlank || line.isDirective) return 0;
-  const visibleTokens = line.tokens.filter((t) => !t.isDirectiveToken);
-  if (visibleTokens.length === 0) return 0;
+
+  const translationText = line.translation?.trim() || '';
+  const hasTranslation = translationText.length > 0;
+  const translationOnly = displayMode === 'translation' && hasTranslation;
+  const showSubTranslation =
+    displayMode === 'bilingual' && mode === 'active' && hasTranslation;
+
   const fontWeight =
     mode === 'active'
       ? theme.layoutMode === 'staggered_kinetic'
@@ -626,8 +707,37 @@ function measureLyricLineBlockHeight(
         : 600
       : 500;
   const font = `${fontWeight} ${fontSize}px ${theme.fontLyric}`;
+
+  if (translationOnly) {
+    const rows = layoutTokensIntoRows(
+      ctx,
+      tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
+      maxWidth,
+      font,
+    );
+    return rows.length * (fontSize * 1.38);
+  }
+
+  const visibleTokens = line.tokens.filter((t) => !t.isDirectiveToken);
+  if (visibleTokens.length === 0) return 0;
   const rows = layoutTokensIntoRows(ctx, visibleTokens, maxWidth, font);
-  return rows.length * (fontSize * 1.38);
+  let totalH = rows.length * (fontSize * 1.38);
+
+  if (showSubTranslation) {
+    const subFontSize = Math.round(fontSize * 0.58);
+    const subFont = `500 ${subFontSize}px ${theme.fontLyric}`;
+    const subRows = layoutTokensIntoRows(
+      ctx,
+      tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
+      maxWidth,
+      subFont,
+    );
+    if (subRows.length > 0) {
+      totalH += Math.round(fontSize * 0.16) + subRows.length * (subFontSize * 1.34);
+    }
+  }
+
+  return totalH;
 }
 
 export function renderLyricVideoFrame({
@@ -758,6 +868,10 @@ export function renderLyricVideoFrame({
 
   const state = getActiveLyricState(project.lines, currentTime, project.timingOffset);
   const lyricPosition = normalizeLyricPosition(project.lyricPosition);
+  const displayMode = resolveBilingualDisplayMode(
+    project.bilingualDisplayMode,
+    project.lines,
+  );
   const metrics = computeLyricFontMetrics({
     width,
     height,
@@ -833,6 +947,7 @@ export function renderLyricVideoFrame({
           previewFontSize,
           theme,
           'next',
+          displayMode,
         );
         const previewLayout = computeLyricStageLayout({
           width,
@@ -864,6 +979,7 @@ export function renderLyricVideoFrame({
           0,
           fadeIn,
           previewLayout.align,
+          displayMode,
         );
       }
     }
@@ -899,6 +1015,7 @@ export function renderLyricVideoFrame({
     metrics.secondaryFontSize,
     theme,
     'prev',
+    displayMode,
   );
   const activeHeight = measureLyricLineBlockHeight(
     ctx,
@@ -907,6 +1024,7 @@ export function renderLyricVideoFrame({
     metrics.activeFontSize,
     theme,
     'active',
+    displayMode,
   );
   const nextHeight = measureLyricLineBlockHeight(
     ctx,
@@ -915,6 +1033,7 @@ export function renderLyricVideoFrame({
     metrics.secondaryFontSize,
     theme,
     'next',
+    displayMode,
   );
 
   const stageLayout = computeLyricStageLayout({
@@ -946,6 +1065,7 @@ export function renderLyricVideoFrame({
       1,
       0.34 * (1 - entryEase * 0.45),
       stageLayout.align,
+      displayMode,
     );
   }
 
@@ -963,6 +1083,7 @@ export function renderLyricVideoFrame({
       state.tokenProgress,
       1,
       stageLayout.align,
+      displayMode,
     );
   }
 
@@ -980,6 +1101,7 @@ export function renderLyricVideoFrame({
       0,
       0.42,
       stageLayout.align,
+      displayMode,
     );
   }
 }

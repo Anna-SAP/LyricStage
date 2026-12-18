@@ -1117,6 +1117,7 @@ async function startServer() {
         analysis,
         timingOffset,
         lyricPosition,
+        bilingualDisplayMode,
         customBackground,
         serverAudioId,
         audioBase64,
@@ -1173,6 +1174,20 @@ async function startServer() {
           ? lyricPosition
           : 'center';
 
+      const hasAnyTranslation = lines.some(
+        (l: { isBlank?: boolean; isDirective?: boolean; translation?: unknown }) =>
+          !l?.isBlank &&
+          !l?.isDirective &&
+          typeof l?.translation === 'string' &&
+          l.translation.trim().length > 0,
+      );
+      const allowedDisplayModes = new Set(['bilingual', 'original', 'translation']);
+      const safeBilingualDisplayMode = !hasAnyTranslation
+        ? 'original'
+        : typeof bilingualDisplayMode === 'string' && allowedDisplayModes.has(bilingualDisplayMode)
+          ? bilingualDisplayMode
+          : 'bilingual';
+
       const meta = {
         id,
         title: typeof title === 'string' && title.trim() ? title.trim() : '未命名作品',
@@ -1184,6 +1199,7 @@ async function startServer() {
         analysis,
         timingOffset: Number(timingOffset) || 0,
         lyricPosition: safeLyricPosition,
+        bilingualDisplayMode: safeBilingualDisplayMode,
         customBackground: customBackground || { type: 'theme' },
         audioMimeType: resolvedMime,
         createdAt: new Date().toISOString(),
