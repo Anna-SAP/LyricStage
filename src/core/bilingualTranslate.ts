@@ -1,4 +1,4 @@
-import { getVisibleLyricLineText, parseLyrics } from './lyrics';
+import { getVisibleLyricLineText, parseLyrics } from './lyrics.ts';
 import type { AlignedLine, ParsedLine } from '../types/lyricVideo';
 
 export type TranslationTargetLanguage = 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko';
