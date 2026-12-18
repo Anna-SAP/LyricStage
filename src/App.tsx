@@ -7,6 +7,7 @@ import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { VideoPlayerStage } from './components/VideoPlayerStage';
 import { applyAlignmentResponse } from './core/alignment';
+import { normalizeLyricPosition } from './core/lyricPosition';
 import { buildIndexedLyricsPromptPayload, parseLyrics } from './core/lyrics';
 import {
   exportAudioAsMp3,
@@ -129,6 +130,7 @@ export default function App() {
             lines: LyricVideoProject['lines'];
             analysis: LyricVideoProject['analysis'];
             timingOffset?: number;
+            lyricPosition?: LyricVideoProject['lyricPosition'];
             customBackground?: LyricVideoProject['customBackground'];
             createdAt: string;
             audioUrl: string;
@@ -156,6 +158,7 @@ export default function App() {
             lines: data.lines,
             analysis: data.analysis,
             timingOffset: data.timingOffset || 0,
+            lyricPosition: normalizeLyricPosition(data.lyricPosition),
             customBackground: data.customBackground || { type: 'theme' },
             createdAt: data.createdAt,
           });
@@ -481,6 +484,7 @@ export default function App() {
         lines: alignedLines,
         analysis: apiResult.analysis,
         timingOffset: 0,
+        lyricPosition: 'center',
         customBackground: { type: 'theme' },
         createdAt: new Date().toISOString(),
       };
@@ -549,6 +553,7 @@ export default function App() {
           lines: project.lines,
           analysis: project.analysis,
           timingOffset: project.timingOffset,
+          lyricPosition: normalizeLyricPosition(project.lyricPosition),
           customBackground: project.customBackground || { type: 'theme' },
           serverAudioId,
           mimeType: activeAudioBlob.type || 'audio/mp3',

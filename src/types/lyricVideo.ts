@@ -86,6 +86,15 @@ export type CarouselTransitionType =
   | 'push_zoom'
   | 'center_split';
 
+export type LyricPosition =
+  | 'center'
+  | 'bottom_left'
+  | 'bottom_right'
+  | 'bottom_center'
+  | 'top_left'
+  | 'top_right'
+  | 'top_center';
+
 export type CustomBackground =
   | { type: 'theme' }
   | { type: 'solid'; color: string }
@@ -110,6 +119,7 @@ export interface LyricVideoProject {
   lines: AlignedLine[];
   analysis: SongMoodAnalysis;
   timingOffset: number;
+  lyricPosition?: LyricPosition;
   customBackground?: CustomBackground;
   createdAt: string;
 }

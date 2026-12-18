@@ -1,6 +1,11 @@
 import { getActiveLyricState } from '../core/alignment';
 import { getCarouselSlideState } from '../core/backgroundCarousel';
 import {
+  computeLyricFontMetrics,
+  computeLyricStageLayout,
+  normalizeLyricPosition,
+} from '../core/lyricPosition';
+import {
   applySolidBackgroundContrast,
   getVisualTheme,
   type VisualThemeSpec,
@@ -603,6 +608,28 @@ function drawLyricLineBlock(
   ctx.restore();
 }
 
+function measureLyricLineBlockHeight(
+  ctx: CanvasRenderingContext2D,
+  line: AlignedLine | undefined,
+  maxWidth: number,
+  fontSize: number,
+  theme: VisualThemeSpec,
+  mode: 'active' | 'prev' | 'next',
+): number {
+  if (!line || line.isBlank || line.isDirective) return 0;
+  const visibleTokens = line.tokens.filter((t) => !t.isDirectiveToken);
+  if (visibleTokens.length === 0) return 0;
+  const fontWeight =
+    mode === 'active'
+      ? theme.layoutMode === 'staggered_kinetic'
+        ? 800
+        : 600
+      : 500;
+  const font = `${fontWeight} ${fontSize}px ${theme.fontLyric}`;
+  const rows = layoutTokensIntoRows(ctx, visibleTokens, maxWidth, font);
+  return rows.length * (fontSize * 1.38);
+}
+
 export function renderLyricVideoFrame({
   ctx,
   width,
@@ -730,7 +757,13 @@ export function renderLyricVideoFrame({
   ctx.restore();
 
   const state = getActiveLyricState(project.lines, currentTime, project.timingOffset);
-  const maxTextWidth = isPortrait ? width * 0.84 : width * 0.76;
+  const lyricPosition = normalizeLyricPosition(project.lyricPosition);
+  const metrics = computeLyricFontMetrics({
+    width,
+    height,
+    position: lyricPosition,
+    fontScale: theme.fontScale,
+  });
 
   // Instrumental intro / interlude / outro scene
   if (state.isInstrumentalGap && state.activeLineIndex === null) {
@@ -783,26 +816,54 @@ export function renderLyricVideoFrame({
     ctx.fillText(subCopy, centerX, centerY + 42 * unit);
     ctx.globalAlpha = 1;
 
-    // Preview upcoming line gliding smoothly toward center in the final 2.5s
+    // Preview upcoming line gliding smoothly toward its configured position in the final 2.5s
     if (state.nextLineIndex !== null && state.nextEntryIn > 0 && state.nextEntryIn <= 2.5) {
       const nextLine = project.lines.find((l) => l.lineIndex === state.nextLineIndex);
       if (nextLine) {
+        ctx.textAlign = 'start';
+        ctx.textBaseline = 'alphabetic';
         const approach = clamp(1 - state.nextEntryIn / 2.5, 0, 1);
         const fadeIn = 0.25 + easeOutCubic(approach) * 0.45;
-        const previewY = height * (0.69 - approach * 0.08);
+        const previewFontSize =
+          lyricPosition === 'center' ? Math.round(28 * unit) : metrics.secondaryFontSize;
+        const previewH = measureLyricLineBlockHeight(
+          ctx,
+          nextLine,
+          metrics.maxTextWidth,
+          previewFontSize,
+          theme,
+          'next',
+        );
+        const previewLayout = computeLyricStageLayout({
+          width,
+          height,
+          position: lyricPosition,
+          letterbox: theme.letterbox,
+          fontScale: theme.fontScale,
+          hasPrevLine: false,
+          hasNextLine: false,
+          prevHeight: 0,
+          activeHeight: previewH,
+          nextHeight: 0,
+          entryEase: 1,
+        });
+        const previewY =
+          lyricPosition === 'center'
+            ? height * (0.69 - approach * 0.08)
+            : previewLayout.activeCenterY;
         drawLyricLineBlock(
           ctx,
           nextLine,
-          centerX,
+          previewLayout.anchorCenterX,
           previewY,
-          maxTextWidth,
-          Math.round(28 * unit),
+          previewLayout.maxTextWidth,
+          previewFontSize,
           theme,
           'next',
           null,
           0,
           fadeIn,
-          'center',
+          previewLayout.align,
         );
       }
     }
@@ -822,36 +883,69 @@ export function renderLyricVideoFrame({
       ? project.lines.find((l) => l.lineIndex === state.nextLineIndex)
       : undefined;
 
-  const baseActiveFontSize = Math.round(
-    (isPortrait ? 44 : 52) * unit * theme.fontScale,
-  );
-  const secondaryFontSize = Math.round(baseActiveFontSize * 0.54);
-
-  const alignMode: 'center' | 'left' | 'right' =
-    theme.layoutMode === 'staggered_kinetic' && activeLine
+  const staggeredSide: 'left' | 'right' | undefined =
+    lyricPosition === 'center' && theme.layoutMode === 'staggered_kinetic' && activeLine
       ? activeLine.lineIndex % 2 === 0
         ? 'left'
         : 'right'
-      : 'center';
+      : undefined;
 
-  // Smooth vertical entrance glide for active line
   const entryEase = easeOutCubic(Math.min(1, state.lineProgress * 5));
-  const activeY = height * 0.49 + (1 - entryEase) * 18 * unit;
+
+  const prevHeight = measureLyricLineBlockHeight(
+    ctx,
+    prevLine,
+    metrics.maxTextWidth,
+    metrics.secondaryFontSize,
+    theme,
+    'prev',
+  );
+  const activeHeight = measureLyricLineBlockHeight(
+    ctx,
+    activeLine,
+    metrics.maxTextWidth,
+    metrics.activeFontSize,
+    theme,
+    'active',
+  );
+  const nextHeight = measureLyricLineBlockHeight(
+    ctx,
+    nextLine,
+    metrics.maxTextWidth,
+    metrics.secondaryFontSize,
+    theme,
+    'next',
+  );
+
+  const stageLayout = computeLyricStageLayout({
+    width,
+    height,
+    position: lyricPosition,
+    letterbox: theme.letterbox,
+    fontScale: theme.fontScale,
+    staggeredSide,
+    hasPrevLine: Boolean(prevLine && prevHeight > 0),
+    hasNextLine: Boolean(nextLine && nextHeight > 0),
+    prevHeight,
+    activeHeight,
+    nextHeight,
+    entryEase,
+  });
 
   if (prevLine) {
     drawLyricLineBlock(
       ctx,
       prevLine,
-      width / 2,
-      height * 0.30 - entryEase * 12 * unit,
-      maxTextWidth,
-      secondaryFontSize,
+      stageLayout.anchorCenterX,
+      stageLayout.prevCenterY,
+      stageLayout.maxTextWidth,
+      metrics.secondaryFontSize,
       theme,
       'prev',
       null,
       1,
       0.34 * (1 - entryEase * 0.45),
-      alignMode,
+      stageLayout.align,
     );
   }
 
@@ -859,16 +953,16 @@ export function renderLyricVideoFrame({
     drawLyricLineBlock(
       ctx,
       activeLine,
-      width / 2,
-      activeY,
-      maxTextWidth,
-      baseActiveFontSize,
+      stageLayout.anchorCenterX,
+      stageLayout.activeCenterY,
+      stageLayout.maxTextWidth,
+      metrics.activeFontSize,
       theme,
       'active',
       state.activeTokenIndex,
       state.tokenProgress,
       1,
-      alignMode,
+      stageLayout.align,
     );
   }
 
@@ -876,16 +970,16 @@ export function renderLyricVideoFrame({
     drawLyricLineBlock(
       ctx,
       nextLine,
-      width / 2,
-      height * 0.69 + (1 - entryEase) * 10 * unit,
-      maxTextWidth,
-      secondaryFontSize,
+      stageLayout.anchorCenterX,
+      stageLayout.nextCenterY,
+      stageLayout.maxTextWidth,
+      metrics.secondaryFontSize,
       theme,
       'next',
       null,
       0,
       0.42,
-      alignMode,
+      stageLayout.align,
     );
   }
 }

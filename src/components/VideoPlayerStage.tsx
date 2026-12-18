@@ -12,15 +12,18 @@ import {
   Check,
   Loader2,
   Palette,
+  LayoutGrid,
 } from 'lucide-react';
 import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
 import { getActiveLyricState } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import { getLyricPositionLabel, normalizeLyricPosition } from '../core/lyricPosition';
 import { getVisibleLyricLineText } from '../core/lyrics';
 import { getVisualTheme } from '../core/themes';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
-import type { CustomBackground, LyricVideoProject } from '../types/lyricVideo';
+import type { CustomBackground, LyricPosition, LyricVideoProject } from '../types/lyricVideo';
 import { BackgroundDrawer } from './BackgroundDrawer';
+import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { TimingDrawer } from './TimingDrawer';
 
 interface VideoPlayerStageProps {
@@ -61,6 +64,7 @@ export function VideoPlayerStage({
   const [isMuted, setIsMuted] = useState(false);
   const [timingOpen, setTimingOpen] = useState(false);
   const [bgDrawerOpen, setBgDrawerOpen] = useState(false);
+  const [positionDrawerOpen, setPositionDrawerOpen] = useState(false);
   const [bgImageVersion, setBgImageVersion] = useState(0);
   const [copied, setCopied] = useState(false);
 
@@ -339,6 +343,8 @@ export function VideoPlayerStage({
               </>
             )}
             <span aria-hidden="true">·</span>
+            <span>歌词位置：{getLyricPositionLabel(project.lyricPosition)}</span>
+            <span aria-hidden="true">·</span>
             <span>{project.analysis?.moodLabelZh || '情绪适配'}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{Math.round(project.analysis?.bpmEstimate || 88)} BPM</span>
@@ -362,6 +368,7 @@ export function VideoPlayerStage({
                 type="button"
                 onClick={() => {
                   setBgDrawerOpen((v) => !v);
+                  setPositionDrawerOpen(false);
                   setTimingOpen(false);
                 }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -377,8 +384,26 @@ export function VideoPlayerStage({
               <button
                 type="button"
                 onClick={() => {
+                  setPositionDrawerOpen((v) => !v);
+                  setBgDrawerOpen(false);
+                  setTimingOpen(false);
+                }}
+                className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  positionDrawerOpen
+                    ? 'border-[#E04F33] bg-[#E04F33]/15 text-[#F4F2ED]'
+                    : 'border-white/15 text-[#D4D4D8] hover:bg-white/5'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <span>歌词位置</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setTimingOpen((v) => !v);
                   setBgDrawerOpen(false);
+                  setPositionDrawerOpen(false);
                 }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   timingOpen
@@ -533,6 +558,18 @@ export function VideoPlayerStage({
             onUpdateProject({ ...project, customBackground: nextBg })
           }
           onClose={() => setBgDrawerOpen(false)}
+        />
+      )}
+
+      {/* Optional Lyric Position Drawer */}
+      {!isShareView && (
+        <LyricPositionDrawer
+          open={positionDrawerOpen}
+          lyricPosition={normalizeLyricPosition(project.lyricPosition)}
+          onChange={(nextPosition: LyricPosition) =>
+            onUpdateProject({ ...project, lyricPosition: nextPosition })
+          }
+          onClose={() => setPositionDrawerOpen(false)}
         />
       )}
 

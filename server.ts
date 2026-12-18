@@ -1116,6 +1116,7 @@ async function startServer() {
         lines,
         analysis,
         timingOffset,
+        lyricPosition,
         customBackground,
         serverAudioId,
         audioBase64,
@@ -1158,6 +1159,20 @@ async function startServer() {
 
       fs.writeFileSync(path.join(shareFolder, 'audio.bin'), audioBuffer);
 
+      const allowedPositions = new Set([
+        'center',
+        'bottom_left',
+        'bottom_right',
+        'bottom_center',
+        'top_left',
+        'top_right',
+        'top_center',
+      ]);
+      const safeLyricPosition =
+        typeof lyricPosition === 'string' && allowedPositions.has(lyricPosition)
+          ? lyricPosition
+          : 'center';
+
       const meta = {
         id,
         title: typeof title === 'string' && title.trim() ? title.trim() : '未命名作品',
@@ -1168,6 +1183,7 @@ async function startServer() {
         lines,
         analysis,
         timingOffset: Number(timingOffset) || 0,
+        lyricPosition: safeLyricPosition,
         customBackground: customBackground || { type: 'theme' },
         audioMimeType: resolvedMime,
         createdAt: new Date().toISOString(),
