@@ -5,6 +5,11 @@ import {
   computeLyricStageLayout,
   normalizeLyricPosition,
 } from '../core/lyricPosition';
+import {
+  layoutLyricBlock,
+  type LyricTextMeasurer,
+  type WrappedVisualLine,
+} from '../core/lyricLineLayout';
 import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
 import {
   applySolidBackgroundContrast,
@@ -63,62 +68,19 @@ function easeOutCubic(t: number): number {
   return 1 - Math.pow(1 - x, 3);
 }
 
-interface WrappedVisualLine {
-  tokens: AlignedToken[];
-  totalWidth: number;
-  tokenMetrics: Array<{
-    token: AlignedToken;
-    fullWidth: number;
-    leadingWidth: number;
-    sungWidth: number;
-  }>;
-}
-
-function layoutTokensIntoRows(
+function createCanvasTextMeasurer(
   ctx: CanvasRenderingContext2D,
-  tokens: AlignedToken[],
-  maxWidth: number,
-  font: string,
-): WrappedVisualLine[] {
-  ctx.save();
-  ctx.font = font;
-
-  const rows: WrappedVisualLine[] = [];
-  let currentTokens: AlignedToken[] = [];
-  let currentMetrics: WrappedVisualLine['tokenMetrics'] = [];
-  let currentWidth = 0;
-
-  for (const token of tokens) {
-    const leadingWidth = token.leadingText ? ctx.measureText(token.leadingText).width : 0;
-    const sungWidth = token.sungText ? ctx.measureText(token.sungText).width : 0;
-    const fullWidth = ctx.measureText(token.raw).width;
-
-    if (currentTokens.length > 0 && currentWidth + fullWidth > maxWidth) {
-      rows.push({
-        tokens: currentTokens,
-        totalWidth: currentWidth,
-        tokenMetrics: currentMetrics,
-      });
-      currentTokens = [token];
-      currentMetrics = [{ token, fullWidth, leadingWidth, sungWidth }];
-      currentWidth = fullWidth;
-    } else {
-      currentTokens.push(token);
-      currentMetrics.push({ token, fullWidth, leadingWidth, sungWidth });
-      currentWidth += fullWidth;
+  fontWeight: number,
+  fontFamily: string,
+): LyricTextMeasurer {
+  let cachedSize = -1;
+  return (text: string, fontSize: number): number => {
+    if (fontSize !== cachedSize) {
+      cachedSize = fontSize;
+      ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
     }
-  }
-
-  if (currentTokens.length > 0) {
-    rows.push({
-      tokens: currentTokens,
-      totalWidth: currentWidth,
-      tokenMetrics: currentMetrics,
-    });
-  }
-
-  ctx.restore();
-  return rows;
+    return ctx.measureText(text).width;
+  };
 }
 
 function drawWaveformAndGrain(
@@ -574,10 +536,8 @@ function drawLyricLineBlock(
         ? 800
         : 600
       : 500;
-  const font = `${fontWeight} ${fontSize}px ${theme.fontLyric}`;
 
   ctx.save();
-  ctx.font = font;
   ctx.textBaseline = 'alphabetic';
   ctx.globalAlpha = clamp(alpha, 0, 1);
 
@@ -587,12 +547,19 @@ function drawLyricLineBlock(
       start: line.start,
       end: line.end,
     }));
-    const rows = layoutTokensIntoRows(ctx, transTokens, maxWidth, font);
-    const rowHeight = fontSize * 1.38;
-    const totalBlockHeight = rows.length * rowHeight;
-    let cursorY = centerY - totalBlockHeight / 2 + fontSize * 0.85;
+    const measurer = createCanvasTextMeasurer(ctx, fontWeight, theme.fontLyric);
+    const transLayout = layoutLyricBlock({
+      tokens: transTokens,
+      maxWidth,
+      baseFontSize: fontSize,
+      lineHeightMultiplier: 1.38,
+      measureText: measurer,
+    });
+    const effFontSize = transLayout.fontSize;
+    ctx.font = `${fontWeight} ${effFontSize}px ${theme.fontLyric}`;
+    let cursorY = centerY - transLayout.totalHeight / 2 + effFontSize * 0.85;
 
-    for (const row of rows) {
+    for (const row of transLayout.rows) {
       let cursorX = centerX - row.totalWidth / 2;
       if (align === 'left') cursorX = centerX - maxWidth / 2;
       if (align === 'right') cursorX = centerX + maxWidth / 2 - row.totalWidth;
@@ -602,35 +569,45 @@ function drawLyricLineBlock(
         ctx.fillText(metric.token.raw, cursorX, cursorY);
         cursorX += metric.fullWidth;
       }
-      cursorY += rowHeight;
+      cursorY += transLayout.rowHeight;
     }
 
     ctx.restore();
     return;
   }
 
-  const rows = layoutTokensIntoRows(ctx, visibleTokens, maxWidth, font);
-  const rowHeight = fontSize * 1.38;
-  const origBlockHeight = rows.length * rowHeight;
+  const origMeasurer = createCanvasTextMeasurer(ctx, fontWeight, theme.fontLyric);
+  const origLayout = layoutLyricBlock({
+    tokens: visibleTokens,
+    maxWidth,
+    baseFontSize: fontSize,
+    lineHeightMultiplier: 1.38,
+    measureText: origMeasurer,
+  });
+  const effectiveOrigFontSize = origLayout.fontSize;
+  const origFont = `${fontWeight} ${effectiveOrigFontSize}px ${theme.fontLyric}`;
 
-  const subFontSize = Math.round(fontSize * 0.58);
-  const subFont = `500 ${subFontSize}px ${theme.fontLyric}`;
-  const subGap = Math.round(fontSize * 0.16);
-  const subRowHeight = subFontSize * 1.34;
-  const subRows = showSubTranslation
-    ? layoutTokensIntoRows(
-        ctx,
-        tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
+  const subBaseFontSize = Math.round(effectiveOrigFontSize * 0.58);
+  const subMeasurer = createCanvasTextMeasurer(ctx, 500, theme.fontLyric);
+  const subLayout = showSubTranslation
+    ? layoutLyricBlock({
+        tokens: tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
         maxWidth,
-        subFont,
-      )
-    : [];
-  const subBlockHeight = subRows.length > 0 ? subGap + subRows.length * subRowHeight : 0;
+        baseFontSize: subBaseFontSize,
+        lineHeightMultiplier: 1.34,
+        measureText: subMeasurer,
+      })
+    : null;
 
-  const totalBlockHeight = origBlockHeight + subBlockHeight;
-  let cursorY = centerY - totalBlockHeight / 2 + fontSize * 0.85;
+  const subGap = Math.round(effectiveOrigFontSize * 0.16);
+  const subBlockHeight =
+    subLayout && subLayout.rows.length > 0 ? subGap + subLayout.totalHeight : 0;
 
-  for (const row of rows) {
+  const totalBlockHeight = origLayout.totalHeight + subBlockHeight;
+  let cursorY = centerY - totalBlockHeight / 2 + effectiveOrigFontSize * 0.85;
+
+  ctx.font = origFont;
+  for (const row of origLayout.rows) {
     let cursorX = centerX - row.totalWidth / 2;
     if (align === 'left') cursorX = centerX - maxWidth / 2;
     if (align === 'right') cursorX = centerX + maxWidth / 2 - row.totalWidth;
@@ -648,7 +625,7 @@ function drawLyricLineBlock(
           metric,
           cursorX,
           cursorY,
-          fontSize,
+          effectiveOrigFontSize,
           theme,
           tokState,
           tokState === 'active' ? tokenProgress : tokState === 'past' ? 1 : 0,
@@ -659,16 +636,16 @@ function drawLyricLineBlock(
       }
       cursorX += metric.fullWidth;
     }
-    cursorY += rowHeight;
+    cursorY += origLayout.rowHeight;
   }
 
-  if (subRows.length > 0) {
-    ctx.font = subFont;
+  if (subLayout && subLayout.rows.length > 0) {
+    ctx.font = `500 ${subLayout.fontSize}px ${theme.fontLyric}`;
     ctx.fillStyle = theme.inkPast;
     ctx.globalAlpha = clamp(alpha * 0.78, 0, 1);
-    let subY = cursorY - fontSize * 0.85 + subGap + subFontSize * 0.85;
+    let subY = cursorY - effectiveOrigFontSize * 0.85 + subGap + subLayout.fontSize * 0.85;
 
-    for (const row of subRows) {
+    for (const row of subLayout.rows) {
       let cursorX = centerX - row.totalWidth / 2;
       if (align === 'left') cursorX = centerX - maxWidth / 2;
       if (align === 'right') cursorX = centerX + maxWidth / 2 - row.totalWidth;
@@ -676,7 +653,7 @@ function drawLyricLineBlock(
         ctx.fillText(metric.token.raw, cursorX, subY);
         cursorX += metric.fullWidth;
       }
-      subY += subRowHeight;
+      subY += subLayout.rowHeight;
     }
   }
 
@@ -706,37 +683,53 @@ function measureLyricLineBlockHeight(
         ? 800
         : 600
       : 500;
-  const font = `${fontWeight} ${fontSize}px ${theme.fontLyric}`;
 
+  ctx.save();
   if (translationOnly) {
-    const rows = layoutTokensIntoRows(
-      ctx,
-      tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
+    const measurer = createCanvasTextMeasurer(ctx, fontWeight, theme.fontLyric);
+    const transLayout = layoutLyricBlock({
+      tokens: tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
       maxWidth,
-      font,
-    );
-    return rows.length * (fontSize * 1.38);
+      baseFontSize: fontSize,
+      lineHeightMultiplier: 1.38,
+      measureText: measurer,
+    });
+    ctx.restore();
+    return transLayout.totalHeight;
   }
 
   const visibleTokens = line.tokens.filter((t) => !t.isDirectiveToken);
-  if (visibleTokens.length === 0) return 0;
-  const rows = layoutTokensIntoRows(ctx, visibleTokens, maxWidth, font);
-  let totalH = rows.length * (fontSize * 1.38);
+  if (visibleTokens.length === 0) {
+    ctx.restore();
+    return 0;
+  }
+
+  const origMeasurer = createCanvasTextMeasurer(ctx, fontWeight, theme.fontLyric);
+  const origLayout = layoutLyricBlock({
+    tokens: visibleTokens,
+    maxWidth,
+    baseFontSize: fontSize,
+    lineHeightMultiplier: 1.38,
+    measureText: origMeasurer,
+  });
+  let totalH = origLayout.totalHeight;
 
   if (showSubTranslation) {
-    const subFontSize = Math.round(fontSize * 0.58);
-    const subFont = `500 ${subFontSize}px ${theme.fontLyric}`;
-    const subRows = layoutTokensIntoRows(
-      ctx,
-      tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
+    const subBaseFontSize = Math.round(origLayout.fontSize * 0.58);
+    const subMeasurer = createCanvasTextMeasurer(ctx, 500, theme.fontLyric);
+    const subLayout = layoutLyricBlock({
+      tokens: tokenizeLine(translationText).map((t) => ({ ...t, start: line.start, end: line.end })),
       maxWidth,
-      subFont,
-    );
-    if (subRows.length > 0) {
-      totalH += Math.round(fontSize * 0.16) + subRows.length * (subFontSize * 1.34);
+      baseFontSize: subBaseFontSize,
+      lineHeightMultiplier: 1.34,
+      measureText: subMeasurer,
+    });
+    if (subLayout.rows.length > 0) {
+      totalH += Math.round(origLayout.fontSize * 0.16) + subLayout.totalHeight;
     }
   }
 
+  ctx.restore();
   return totalH;
 }
 
